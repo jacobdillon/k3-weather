@@ -14,7 +14,7 @@ WIFI_SAVER=1
 SLEEP=1
 MBTA_INTERVAL=300
 VIEW=mbta
-QUIET_HOURS="02:00-04:30" # weather.conf can set QUIET_HOURS="" to turn it off
+QUIET_HOURS="02:00-04:30,10:00-16:00" # weather.conf can set QUIET_HOURS="" to turn it off
 EXTRA_ARGS=
 [ -f "$EXT/weather.conf" ] && . "$EXT/weather.conf"
 [ "$WIFI_SAVER" = 1 ] && EXTRA_ARGS="$EXTRA_ARGS --wifi-saver"

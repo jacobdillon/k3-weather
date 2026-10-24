@@ -86,7 +86,7 @@ Everything lives in `extensions/weather/weather.conf`:
 | `MBTA1`…`MBTA3` | two Red Line rows | MBTA rows; see [MBTA departures](#mbta-departures) |
 | `MBTA_INTERVAL` | `300` | seconds between refreshes in the MBTA view |
 | `VIEW` | `mbta` | bottom half at start: `mbta` or `days` |
-| `QUIET_HOURS` | `02:00-04:30` | local time window with no MBTA updates (see [MBTA departures](#mbta-departures)); empty = off |
+| `QUIET_HOURS` | `02:00-04:30,10:00-16:00` | local time windows with no MBTA updates, comma-separated, up to 4 (see [MBTA departures](#mbta-departures)); empty = off |
 | `EXTRA_ARGS` | | extra command-line options, e.g. `--no-invert` |
 
 With `WIFI_SAVER=1`, the app turns wifi on before each fetch with `lipc-set-prop com.lab126.wifid enable 1`. It retries for up to 60 seconds while the network comes up, which usually takes 8–15 s, then switches wifi off again.
@@ -124,12 +124,12 @@ MBTA2="place-cntsq Red 0 Red to Ashmont/Braintree @ Central"
 
 Departures are shown as clock times, which stay correct even when the screen is a few minutes old. "updated …" at the top right of the section says when they were fetched.
 
-**Quiet hours** (`QUIET_HOURS="02:00-04:30"` by default) cover the hours when the T isn't running:
+**Quiet hours** pause departures when you don't need them. The default, `QUIET_HOURS="02:00-04:30,10:00-16:00"`, covers the hours the T isn't running plus the middle of the day:
 
-- During the window, the app fetches no departures, and the MBTA view refreshes on the forecast's 30-minute `INTERVAL` instead of every 5 minutes.
-- Each row reads "Quiet hours: back at 4:30 AM" instead of showing stale times.
+- During a window, the app fetches no departures, and the MBTA view refreshes on the forecast's 30-minute `INTERVAL` instead of every 5 minutes. That saves battery.
+- Each row reads "Quiet hours: back at 4:00 PM" instead of showing stale times.
 - The app wakes just after the window ends, so live departures are back on time.
-- Windows that cross midnight (e.g. `23:00-05:00`) work too.
+- List up to 4 windows, comma-separated. Windows that cross midnight (e.g. `23:00-05:00`) work, and back-to-back windows count as one stretch.
 
 Some technical details:
 

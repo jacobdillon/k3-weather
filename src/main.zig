@@ -46,11 +46,12 @@ const Config = struct {
     mbta_interval: u32 = 300,
     view: ui.View = .days,
     /// Local time window with no MBTA updates (the T isn't running).
-    quiet: ?QuietHours = null,
+    quiet: ?QuietSchedule = null,
 };
 
 fn usage() noreturn {
-    log(
+    // Written directly: the text is longer than log()'s line buffer.
+    const text =
         \\usage: k3-weather [options]
         \\  --lat N --lon N        location (default Cambridge, MA)
         \\  --name TEXT            label shown in the header
@@ -68,8 +69,10 @@ fn usage() noreturn {
         \\                         "place-cntsq Red 1 Red to Alewife @ Central"
         \\  --mbta-interval SECONDS refresh period in the MBTA view (default 300)
         \\  --view days|mbta       which bottom half to start with (default days)
-        \\  --quiet-hours HH:MM-HH:MM  no MBTA updates in this local time window
-    , .{});
+        \\  --quiet-hours HH:MM-HH:MM[,...]  local time windows with no MBTA updates (up to 4)
+        \\
+    ;
+    _ = c.write(2, text, text.len);
     std.process.exit(2);
 }
 
@@ -105,7 +108,7 @@ fn parseArgs(argv: []const [*:0]const u8) Config {
             else if (eql(a, "--mbta")) cfg.board.add(v) catch usage() //
             else if (eql(a, "--mbta-interval")) cfg.mbta_interval = seconds(v) //
             else if (eql(a, "--view")) cfg.view = std.meta.stringToEnum(ui.View, v) orelse usage() //
-            else if (eql(a, "--quiet-hours")) cfg.quiet = QuietHours.parse(v) orelse usage() //
+            else if (eql(a, "--quiet-hours")) cfg.quiet = QuietSchedule.parse(v) orelse usage() //
             else usage();
         }
     }
@@ -155,14 +158,75 @@ const QuietHours = struct {
         const d = @as(i64, q.end) * 60 - sec;
         return if (d > 0) d else d + 86400;
     }
+};
 
-    /// The end of the window as "HH:MM".
-    fn endHHMM(q: QuietHours) [5]u8 {
+/// Up to four quiet windows, e.g. "02:00-04:30,10:00-16:00".
+const QuietSchedule = struct {
+    windows: [4]QuietHours = undefined,
+    n: usize = 0,
+
+    fn parse(s: []const u8) ?QuietSchedule {
+        var q = QuietSchedule{};
+        var it = std.mem.tokenizeScalar(u8, s, ',');
+        while (it.next()) |part| {
+            if (q.n == q.windows.len) return null;
+            q.windows[q.n] = QuietHours.parse(std.mem.trim(u8, part, " ")) orelse return null;
+            q.n += 1;
+        }
+        return if (q.n == 0) null else q;
+    }
+
+    /// Whether any window covers `sec` (seconds after local midnight).
+    fn contains(q: QuietSchedule, sec: i64) bool {
+        for (q.windows[0..q.n]) |w| {
+            if (w.contains(@mod(sec, 86400))) return true;
+        }
+        return false;
+    }
+
+    /// Seconds from `sec` until no window covers the time, following
+    /// windows that touch or overlap (0 if not in quiet hours).
+    fn untilEnd(q: QuietSchedule, sec: i64) i64 {
+        var t = sec;
+        for (0..q.n) |_| { // each step moves past one window
+            const w = for (q.windows[0..q.n]) |w| {
+                if (w.contains(@mod(t, 86400))) break w;
+            } else break;
+            t += w.untilEnd(@mod(t, 86400));
+        }
+        return t - sec;
+    }
+
+    /// When quiet hours covering `sec` end, as local "HH:MM".
+    fn endHHMM(q: QuietSchedule, sec: i64) [5]u8 {
+        const m: u64 = @intCast(@divTrunc(@mod(sec + q.untilEnd(sec), 86400), 60));
         var out: [5]u8 = undefined;
-        _ = std.mem.print(&out, "{d:0>2}:{d:0>2}", .{ q.end / 60, q.end % 60 }) catch unreachable;
+        _ = std.mem.print(&out, "{d:0>2}:{d:0>2}", .{ m / 60, m % 60 }) catch unreachable;
         return out;
     }
 };
+
+test QuietSchedule {
+    const h = 3600;
+    const q = QuietSchedule.parse("02:00-04:30, 10:00-16:00").?;
+    try std.testing.expectEqual(@as(usize, 2), q.n);
+    try std.testing.expect(q.contains(3 * h));
+    try std.testing.expect(q.contains(12 * h));
+    try std.testing.expect(!q.contains(8 * h));
+    try std.testing.expect(!q.contains(16 * h));
+    try std.testing.expectEqual(@as(i64, 4 * h), q.untilEnd(12 * h));
+    try std.testing.expectEqualStrings("16:00", &q.endHHMM(12 * h));
+    try std.testing.expectEqualStrings("04:30", &q.endHHMM(3 * h));
+    try std.testing.expectEqual(@as(i64, 0), q.untilEnd(8 * h));
+
+    // Back-to-back windows count as one stretch, across midnight too.
+    const chained = QuietSchedule.parse("23:00-02:00,02:00-04:30").?;
+    try std.testing.expectEqual(@as(i64, 5 * h + 30 * 60), chained.untilEnd(23 * h));
+    try std.testing.expectEqualStrings("04:30", &chained.endHHMM(23 * h + 30 * 60));
+
+    try std.testing.expect(QuietSchedule.parse("") == null);
+    try std.testing.expect(QuietSchedule.parse("02:00-04:30,nope") == null);
+}
 
 test QuietHours {
     const q = QuietHours.parse("02:00-04:30").?;
@@ -171,7 +235,6 @@ test QuietHours {
     try std.testing.expect(q.contains(4 * 3600 + 29 * 60 + 59));
     try std.testing.expect(!q.contains(4 * 3600 + 30 * 60));
     try std.testing.expectEqual(@as(i64, 30 * 60), q.untilEnd(4 * 3600));
-    try std.testing.expectEqualStrings("04:30", &q.endHHMM());
 
     const night = QuietHours.parse("23:00-05:00").?; // wraps past midnight
     try std.testing.expect(night.contains(23 * 3600 + 30 * 60));
@@ -392,7 +455,7 @@ const App = struct {
             .board = if (app.hasMbta()) &app.board else null,
             .view = app.view,
             .sleep = app.cfg.sleep,
-            .mbta_paused_until = if (app.showingMbta() and app.inQuietHours()) app.cfg.quiet.?.endHHMM() else null,
+            .mbta_paused_until = if (app.showingMbta() and app.inQuietHours()) app.cfg.quiet.?.endHHMM(app.localSecondOfDay().?) else null,
         });
     }
 
