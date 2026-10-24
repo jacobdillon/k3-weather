@@ -352,7 +352,13 @@ const App = struct {
         const result = app.fetchForecast();
         app.noteZone(result);
         // `result` has been parsed out of net_buf, so the buffer is free again.
-        if (app.mbtaLive()) app.board.refresh(&net_buf);
+        // Without a network, MBTA would only fail too, after more radio time.
+        if (app.mbtaLive()) {
+            if (result) |_| app.board.refresh(&net_buf) else |e| switch (e) {
+                error.Resolve, error.Connect, error.Timeout => log("no network; skipping MBTA", .{}),
+                else => app.board.refresh(&net_buf),
+            }
+        }
         return result;
     }
 
@@ -406,6 +412,7 @@ const App = struct {
         } else |err| {
             app.fail_streak += 1;
             log("fetch failed: {s}", .{@errorName(err)});
+            if (err == error.Resolve or err == error.Connect) kindle.logNetwork();
             app.logBattery(@errorName(err));
             if (app.weather) |*w| app.draw(w, .{ .failed = @errorName(err) }) else {
                 var mb: [96]u8 = undefined;
@@ -538,6 +545,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     app.fb = try display.Framebuffer.open(cfg.fb, cfg.invert);
     log("framebuffer {d}x{d} {d}bpp stride {d} invert={}", .{ app.fb.xres, app.fb.yres, app.fb.bpp, app.fb.stride, app.fb.invert });
     app.inputs = Inputs.open();
+
+    // A Kindle 3G's modem is useless now that 3G networks are gone; make sure
+    // it isn't on (or searching) while we run. The log shows its state.
+    kindle.logWan("before");
+    kindle.stopWan();
+    kindle.logWan("after");
 
     ui.renderMessage(&screen, cfg.name, "Fetching weather…");
     app.fb.show(&screen);

@@ -95,6 +95,35 @@ pub fn setWifi(on: bool) void {
     sys.run("lipc-set-prop com.lab126.wifid enable {d}", .{@intFromBool(on)});
 }
 
+// --------------------------------------------------------------------- 3G
+//
+// The Kindle 3G has a GSM/3G modem. US 3G networks are gone, so a modem
+// left on can only search for one, and the connection manager may also
+// prefer it when wifi is switched off between fetches.
+
+/// Log the 3G service's properties (state, power), e.g. before and after
+/// switching it off. Quiet on Wi-Fi-only Kindles.
+pub fn logWan(label: []const u8) void {
+    var buf: [1024]u8 = undefined;
+    const out = sys.output("lipc-probe -v com.lab126.wan 2>/dev/null", &buf) orelse return;
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    while (lines.next()) |line| sys.log("3g {s}: {s}", .{ label, std.mem.trim(u8, line, " \t") });
+}
+
+/// Switch the 3G modem off for this session.
+pub fn stopWan() void {
+    sys.run("lipc-set-prop com.lab126.wan stopWan 1", .{});
+}
+
+/// After a network failure: where DNS points and which interfaces are up.
+pub fn logNetwork() void {
+    var buf: [512]u8 = undefined;
+    const out = sys.output("grep nameserver /etc/resolv.conf 2>&1 | tr '\\n' ' '; echo; " ++
+        "ifconfig 2>/dev/null | grep -e '^[a-z]' -e 'inet addr' | tr -s ' ' | tr '\\n' ' '", &buf) orelse return;
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    while (lines.next()) |line| sys.log("network: {s}", .{line});
+}
+
 // ---------------------------------------------------------------- suspend
 //
 // Sleep between updates by suspending the kernel directly, the way
@@ -116,7 +145,18 @@ pub fn suspendFor(seconds: i64) !void {
     var buf: [24]u8 = undefined;
     try writeSysfs(wakeup_enable, try std.mem.print(&buf, "{d}", .{seconds}));
     sys.log("suspending for {d}s", .{seconds});
-    try writeSysfs("/sys/power/state", "mem");
+    // The kernel sometimes answers BUSY (a driver not ready to suspend yet);
+    // that clears within seconds, so retry rather than stay awake a cycle.
+    var tries: u32 = 1;
+    while (true) : (tries += 1) {
+        writeSysfs("/sys/power/state", "mem") catch |e| {
+            if (e != error.Busy or tries == 3) return e;
+            sys.sleepMs(2000);
+            continue;
+        };
+        if (tries > 1) sys.log("suspended on attempt {d}", .{tries});
+        return;
+    }
 }
 
 fn writeSysfs(path: [:0]const u8, data: []const u8) !void {
@@ -126,10 +166,10 @@ fn writeSysfs(path: [:0]const u8, data: []const u8) !void {
     if (c.write(fd, data.ptr, data.len) < 0) return errnoError(path);
 }
 
-fn errnoError(path: []const u8) error{SysfsWrite} {
+fn errnoError(path: []const u8) error{ Busy, SysfsWrite } {
     const e: c.E = @fromBackingInt(@intCast(c._errno().*));
     sys.log("writing {s} failed: {s}", .{ path, @tagName(e) });
-    return error.SysfsWrite;
+    return if (e == .BUSY) error.Busy else error.SysfsWrite;
 }
 
 pub const WakeSource = enum { power_button, unknown, other };
