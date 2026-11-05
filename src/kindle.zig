@@ -1,4 +1,4 @@
-//! Kindle 3 system integration: battery, wifi and powerd (via lipc).
+//! Kindle 3 system integration: battery, wifi and RTC suspend.
 
 const std = @import("std");
 const c = std.c;
@@ -95,31 +95,19 @@ pub fn setWifi(on: bool) void {
     sys.run("lipc-set-prop com.lab126.wifid enable {d}", .{@intFromBool(on)});
 }
 
-// --------------------------------------------------------------------- 3G
-//
-// The Kindle 3G has a GSM/3G modem. US 3G networks are gone, so a modem
-// left on can only search for one, and the connection manager may also
-// prefer it when wifi is switched off between fetches.
-
-/// Log the 3G service's properties (state, power), e.g. before and after
-/// switching it off. Quiet on Wi-Fi-only Kindles.
-pub fn logWan(label: []const u8) void {
-    var buf: [1024]u8 = undefined;
-    const out = sys.output("lipc-probe -v com.lab126.wan 2>/dev/null", &buf) orelse return;
-    var lines = std.mem.tokenizeScalar(u8, out, '\n');
-    while (lines.next()) |line| sys.log("3g {s}: {s}", .{ label, std.mem.trim(u8, line, " \t") });
-}
-
-/// Switch the 3G modem off for this session.
-pub fn stopWan() void {
-    sys.run("lipc-set-prop com.lab126.wan stopWan 1", .{});
-}
-
-/// After a network failure: where DNS points and which interfaces are up.
+/// After a network failure, with wifi still on: how far the connection got.
+/// No address means wifi or DHCP failed; a reachable gateway with failing
+/// DNS means the wifi is fine but the internet is down. Only named fields
+/// are logged, so no MAC addresses or device identifiers reach the log.
 pub fn logNetwork() void {
     var buf: [512]u8 = undefined;
-    const out = sys.output("grep nameserver /etc/resolv.conf 2>&1 | tr '\\n' ' '; echo; " ++
-        "ifconfig 2>/dev/null | grep -e '^[a-z]' -e 'inet addr' | tr -s ' ' | tr '\\n' ' '", &buf) orelse return;
+    const out = sys.output(
+        \\ip=$(ifconfig wlan0 2>/dev/null | grep 'inet addr' | tr -s ' ' | cut -d' ' -f3)
+        \\gw=$(route -n 2>/dev/null | grep '^0\.0\.0\.0' | tr -s ' ' | cut -d' ' -f2)
+        \\echo "wifid=$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null) signal=$(lipc-get-prop com.lab126.wifid signalStrength 2>/dev/null)"
+        \\echo "ip=${ip:-none} gateway=${gw:-none} link=$(grep wlan0 /proc/net/wireless 2>/dev/null | tr -s ' ')"
+        \\[ -n "$gw" ] && echo "gateway ping: $(ping -c 1 "$gw" 2>&1 | grep -e received -e alive | head -n 1)"
+    , &buf) orelse return;
     var lines = std.mem.tokenizeScalar(u8, out, '\n');
     while (lines.next()) |line| sys.log("network: {s}", .{line});
 }

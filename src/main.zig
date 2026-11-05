@@ -206,6 +206,22 @@ const QuietSchedule = struct {
     }
 };
 
+/// Seconds to wait after `streak` failed updates in a row: 1, 2, 4 ...
+/// minutes, up to `cap`.
+fn retryDelay(streak: u32, cap: i64) i64 {
+    return @min(cap, @as(i64, 60) << @intCast(@min(streak -| 1, 10)));
+}
+
+test retryDelay {
+    const cap = 1800; // the default forecast interval
+    const expected = [_]i64{ 60, 120, 240, 480, 960, 1800, 1800 };
+    for (expected, 1..) |want, streak| {
+        try std.testing.expectEqual(want, retryDelay(@intCast(streak), cap));
+    }
+    // A long outage stays at the cap, past the 5-minute MBTA period.
+    try std.testing.expectEqual(@as(i64, 1800), retryDelay(400, cap));
+}
+
 test QuietSchedule {
     const h = 3600;
     const q = QuietSchedule.parse("02:00-04:30, 10:00-16:00").?;
@@ -380,9 +396,11 @@ const App = struct {
     /// (wall-clock seconds). Counting from the start keeps the time spent
     /// waking and fetching from stretching every cycle.
     fn nextDue(app: *const App, started: i64, ok: bool) i64 {
-        // After failures, back off (1, 2, 4 ... min, up to the period) so a
-        // dead network doesn't keep the radio busy every cycle.
-        const delay = if (ok) app.period() else @min(app.period(), @as(i64, 60) << @intCast(@min(app.fail_streak -| 1, 6)));
+        // After failures, back off so a dead network doesn't keep the radio
+        // busy every cycle. The cap is the forecast interval, not the current
+        // period: in the MBTA view that is only 5 minutes, which is where
+        // nearly every retry would otherwise land.
+        const delay = if (ok) app.period() else retryDelay(app.fail_streak, @max(app.period(), app.cfg.interval));
         var due = started + delay;
         // In quiet hours with the MBTA view up, wake just after they end
         // (a few seconds' margin, since wake-ups can be a second early) so
@@ -415,12 +433,16 @@ const App = struct {
         const result = app.fetchForecast();
         app.noteZone(result);
         // `result` has been parsed out of net_buf, so the buffer is free again.
-        // Without a network, MBTA would only fail too, after more radio time.
-        if (app.mbtaLive()) {
-            if (result) |_| app.board.refresh(&net_buf) else |e| switch (e) {
-                error.Resolve, error.Connect, error.Timeout => log("no network; skipping MBTA", .{}),
-                else => app.board.refresh(&net_buf),
-            }
+        if (result) |_| {
+            if (app.mbtaLive()) app.board.refresh(&net_buf);
+        } else |e| switch (e) {
+            error.Resolve, error.Connect, error.Timeout => {
+                // Snapshot now: wifi is switched off as this function returns.
+                kindle.logNetwork();
+                // Without a network, MBTA would only fail too, after more radio time.
+                if (app.mbtaLive()) log("no network; skipping MBTA", .{});
+            },
+            else => if (app.mbtaLive()) app.board.refresh(&net_buf),
         }
         return result;
     }
@@ -475,7 +497,6 @@ const App = struct {
         } else |err| {
             app.fail_streak += 1;
             log("fetch failed: {s}", .{@errorName(err)});
-            if (err == error.Resolve or err == error.Connect) kindle.logNetwork();
             app.logBattery(@errorName(err));
             if (app.weather) |*w| app.draw(w, .{ .failed = @errorName(err) }) else {
                 var mb: [96]u8 = undefined;
@@ -608,12 +629,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     app.fb = try display.Framebuffer.open(cfg.fb, cfg.invert);
     log("framebuffer {d}x{d} {d}bpp stride {d} invert={}", .{ app.fb.xres, app.fb.yres, app.fb.bpp, app.fb.stride, app.fb.invert });
     app.inputs = Inputs.open();
-
-    // A Kindle 3G's modem is useless now that 3G networks are gone; make sure
-    // it isn't on (or searching) while we run. The log shows its state.
-    kindle.logWan("before");
-    kindle.stopWan();
-    kindle.logWan("after");
 
     ui.renderMessage(&screen, cfg.name, "Fetching weather…");
     app.fb.show(&screen);

@@ -234,7 +234,9 @@ fn drawBattery(canvas: *cv.Canvas, x: i32, y: i32, bat: kindle.Battery) void {
     const fill_w: i32 = @divTrunc((bw - 8) * @as(i32, bat.pct), 100);
     canvas.fillRect(x + 4, y + 4, fill_w, bh - 8, cv.black);
 
-    const low = bat.pct <= 20 and !bat.charging;
+    // Well above empty: this Kindle's gauge falls from ~20% to ~6% in one step,
+    // and it dies hours later, so 30% gives about a day's notice.
+    const low = bat.pct <= 30 and !bat.charging;
     var buf: [32]u8 = undefined;
     const s = std.mem.print(&buf, "{d}%{s}", .{
         bat.pct,

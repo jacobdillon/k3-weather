@@ -16,7 +16,7 @@ A full-screen weather and transit display for a jailbroken Kindle 3 (Keyboard), 
   - Weather conditions go to a plurality vote; on a three-way tie, GFS wins.
   - Open-Meteo has no server-side cross-model average; its default `best_match` picks a single model per location.
 - **Refreshes** every 30 minutes, or every 5 minutes while the MBTA view is showing, except during configurable overnight quiet hours. Each refresh is a full e-ink refresh, which clears ghosting.
-- **Battery:** a battery indicator under the header turns bold with "charge me" at 20% or below. `battery.csv` logs the level at every refresh.
+- **Battery:** a battery indicator under the header turns bold with "charge me" at 30% or below. `battery.csv` logs the level at every refresh.
 - **Power saving:** by default the Kindle is suspended between refreshes and woken by its RTC alarm, and wifi is only on while fetching.
 - **No API keys.** Open-Meteo is fetched over plain HTTP, so the Kindle's outdated TLS stack doesn't matter. MBTA is fetched over HTTPS with Zig's own TLS client.
 - **A single static ARM binary** (musl, soft-float, ARM1136). The Kindle needs nothing beyond a jailbreak and KUAL.
@@ -70,7 +70,7 @@ While the display runs, the launcher:
 
 Both are undone when the app exits, and wifi is switched back on.
 
-If a fetch fails, the last good data stays on screen, with `OFFLINE (reason)` in the status line. The app then backs off: it retries after 1 minute, then 2, 4, 8 and so on, up to the normal refresh interval. That stops a dead network from keeping the wifi radio busy every cycle.
+If a fetch fails, the last good data stays on screen, with `OFFLINE (reason)` in the status line. The app then backs off: it retries after 1 minute, then 2, 4, 8 and so on, up to `INTERVAL` (30 minutes), even in the MBTA view. That stops a dead network from keeping the wifi radio busy every cycle. Any key, or sliding the power switch, retries straight away.
 
 ## Configuration
 
@@ -102,7 +102,15 @@ The next refresh is due one period after the previous one *started*, so the 20�
 
 The forecast stays on screen while the Kindle is suspended, because e-ink keeps its image without power. powerd stays out of it: the stock UI remains paused and `preventScreenSaver` remains 1, so the Kindle never shows its own screensaver. After every wake, the log records the kernel's wake source. If the kernel refuses to suspend, the log says why, and the app stays awake for that cycle.
 
-For comparison, staying awake with the wifi saver on and 5-minute MBTA refreshes drained about 4.6% of the battery per hour, roughly 20 hours per charge. The battery log shows how much sleep mode improves on that.
+Measured on one Kindle 3 with the wifi saver on and 5-minute MBTA refreshes:
+
+| Mode | Drain | Per charge |
+| --- | --- | --- |
+| Awake | about 4.2%/h | about 1 day |
+| Sleep mode, no quiet hours | about 0.6%/h | about 5–6 days |
+| Sleep mode with the default quiet hours | about 0.4%/h | about 8 days |
+
+Most of the sleep-mode drain is the wake-ups themselves, each with an 8–11 s wifi reconnect. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to a minute.
 
 **Why not powerd?** The usual Kindle approach is to set powerd's `rtcWakeup` property during its brief `readyToSuspend` state. On the Kindle 3, that didn't work:
 
@@ -145,7 +153,8 @@ The log is `extensions/weather/weather.log`.
 - **The screen looks like a photo negative:** set `EXTRA_ARGS="--no-invert"`. The Kindle 3's 4-bit framebuffer stores white as 0, and the app assumes that by default.
 - **The image is drawn but the screen never changes:** the app tries the `FBIO_EINK_UPDATE_DISPLAY` ioctl first, then `/proc/eink_fb/update_display`. Check the log for errors.
 - **Home doesn't exit:** look up the key code in the log, and add it to the `.quit` case in `Inputs.wait` in `src/main.zig`.
-- **`No data yet (Resolve)` or `OFFLINE (Resolve)`:** wifi isn't connected. Connect once from the normal Kindle UI before starting.
+- **`No data yet (Resolve)` or `OFFLINE (Resolve)`:** the Kindle couldn't reach the network. If it never worked, connect once from the normal Kindle UI before starting. Otherwise check the `network:` lines logged with each failure: `ip=none` means wifi or DHCP failed, and an address with a working `gateway ping` means your wifi is fine but the internet is down.
+- **The battery suddenly drops from about 20% to about 6%:** this is the battery gauge correcting itself, which is typical of an aged battery. It happened on every charge of the Kindle this was tested on, and the Kindle shut down at 4% between 2 and 5 hours later. Treat about 20% as empty, which is why "charge me" appears at 30%.
 
 ## Development
 
