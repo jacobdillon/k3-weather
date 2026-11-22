@@ -89,7 +89,7 @@ Everything lives in `extensions/weather/weather.conf`:
 | `QUIET_HOURS` | `02:00-04:30,10:00-16:00` | local time windows with no MBTA updates, comma-separated, up to 4 (see [MBTA departures](#mbta-departures)); empty = off |
 | `EXTRA_ARGS` | | extra command-line options, e.g. `--no-invert` |
 
-With `WIFI_SAVER=1`, the app turns wifi on before each fetch with `lipc-set-prop com.lab126.wifid enable 1`. It retries for up to 60 seconds while the network comes up, which usually takes 8–15 s, then switches wifi off again.
+With `WIFI_SAVER=1`, the app turns wifi on before each fetch with `lipc-set-prop com.lab126.wifid enable 1`. It retries while the network comes up, which usually takes 8–15 s, then switches wifi off again. It waits up to 60 seconds, or 2 minutes after a failed update, since connections during a flaky spell can take most of a minute. A connection that takes longer than 12 s is logged step by step in `wifi after …s:` lines.
 
 ## Sleep mode
 
@@ -110,7 +110,7 @@ Measured on one Kindle 3 with the wifi saver on and 5-minute MBTA refreshes:
 | Sleep mode, no quiet hours | about 0.6%/h | about 5–6 days |
 | Sleep mode with the default quiet hours | about 0.4%/h | about 8 days |
 
-Most of the sleep-mode drain is the wake-ups themselves, each with an 8–11 s wifi reconnect. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to a minute.
+Most of the sleep-mode drain is the wake-ups themselves, each with an 8–11 s wifi reconnect. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to 2 minutes.
 
 **Why not powerd?** The usual Kindle approach is to set powerd's `rtcWakeup` property during its brief `readyToSuspend` state. On the Kindle 3, that didn't work:
 
@@ -153,7 +153,7 @@ The log is `extensions/weather/weather.log`.
 - **The screen looks like a photo negative:** set `EXTRA_ARGS="--no-invert"`. The Kindle 3's 4-bit framebuffer stores white as 0, and the app assumes that by default.
 - **The image is drawn but the screen never changes:** the app tries the `FBIO_EINK_UPDATE_DISPLAY` ioctl first, then `/proc/eink_fb/update_display`. Check the log for errors.
 - **Home doesn't exit:** look up the key code in the log, and add it to the `.quit` case in `Inputs.wait` in `src/main.zig`.
-- **`No data yet (Resolve)` or `OFFLINE (Resolve)`:** the Kindle couldn't reach the network. If it never worked, connect once from the normal Kindle UI before starting. Otherwise check the `network:` lines logged with each failure: `ip=none` means wifi or DHCP failed, and an address with a working `gateway ping` means your wifi is fine but the internet is down.
+- **`No data yet (Resolve)` or `OFFLINE (Resolve)`:** the Kindle couldn't reach the network. If it never worked, connect once from the normal Kindle UI before starting. Otherwise check the `network:` lines logged with each failure: `ip=none` means wifi or DHCP failed, and an address with a working `gateway ping` means your wifi is fine but the internet is down. For slow or failed connections, the `wifi after …s:` lines show where joining stalled: `not associated` means the Kindle couldn't join the access point, and `associated` without `has ip` means DHCP failed.
 - **The battery suddenly drops from about 20% to about 6%:** this is the battery gauge correcting itself, which is typical of an aged battery. It happened on every charge of the Kindle this was tested on, and the Kindle shut down at 4% between 2 and 5 hours later. Treat about 20% as empty, which is why "charge me" appears at 30%.
 
 ## Development

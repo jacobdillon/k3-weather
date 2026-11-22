@@ -112,6 +112,22 @@ pub fn logNetwork() void {
     while (lines.next()) |line| sys.log("network: {s}", .{line});
 }
 
+/// How far a wifi connection has got, as one line: wifid's state, whether
+/// the radio is associated with an access point, and whether wlan0 has an
+/// address. Like logNetwork, it reports no addresses or identifiers.
+pub fn wifiState(buf: []u8) []const u8 {
+    const out = sys.output(
+        \\s=$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null)
+        \\case "$(iwconfig wlan0 2>/dev/null)" in
+        \\*Not-Associated*) s="$s, not associated" ;;
+        \\*"Access Point"*) s="$s, associated" ;;
+        \\esac
+        \\ifconfig wlan0 2>/dev/null | grep -q 'inet addr' && s="$s, has ip"
+        \\echo "${s:-unknown}"
+    , buf) orelse return "unknown";
+    return std.mem.trim(u8, out, " \r\n");
+}
+
 // ---------------------------------------------------------------- suspend
 //
 // Sleep between updates by suspending the kernel directly, the way

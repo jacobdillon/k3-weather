@@ -447,11 +447,16 @@ const App = struct {
         return result;
     }
 
-    /// With the wifi saver, retry for up to a minute while the network
-    /// comes up after switching wifi on (or resuming).
+    /// With the wifi saver, retry while the network comes up after switching
+    /// wifi on (or resuming): for up to a minute, or two after a failed
+    /// update, since connects during flaky spells have taken nearly a minute.
     fn fetchForecast(app: *App) !Weather {
         const cfg = &app.cfg;
         const start = sys.nowMs();
+        const limit_ms: i64 = if (app.fail_streak > 0) 120_000 else 60_000;
+        var state_buf: [128]u8 = undefined;
+        var last_buf: [128]u8 = undefined;
+        var last: []const u8 = "";
         while (true) {
             if (forecast.fetch(cfg.lat, cfg.lon, cfg.units, &net_buf)) |w| {
                 if (cfg.wifi_saver) {
@@ -460,8 +465,20 @@ const App = struct {
                 }
                 return w;
             } else |err| switch (err) {
-                error.Resolve, error.Connect, error.Timeout => if (!cfg.wifi_saver or sys.nowMs() - start > 60_000) return err,
+                error.Resolve, error.Connect, error.Timeout => if (!cfg.wifi_saver or sys.nowMs() - start > limit_ms) return err,
                 else => return err,
+            }
+            // A normal connect takes 8-11 s. Past that, log each change in
+            // how far the connection has got, to show where a slow one stalls.
+            const elapsed = sys.nowMs() - start;
+            if (elapsed > 12_000) {
+                const s = kindle.wifiState(&state_buf);
+                if (!std.mem.eql(u8, s, last)) {
+                    log("wifi after {d}s: {s}", .{ @divTrunc(elapsed, 1000), s });
+                    const n = @min(s.len, last_buf.len);
+                    @memcpy(last_buf[0..n], s[0..n]);
+                    last = last_buf[0..n];
+                }
             }
             sys.sleepMs(3000);
         }
