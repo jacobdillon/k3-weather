@@ -181,6 +181,15 @@ const CloudShape = struct {
         for (s.parts) |p| if (p.inside(x, y)) return true;
         return false;
     }
+    pub fn covers(s: CloudShape, x: f32, y: f32) cv.Cover {
+        var best: cv.Cover = .none;
+        for (s.parts) |p| switch (p.covers(x, y)) {
+            .full => return .full,
+            .edge => best = .edge,
+            .none => {},
+        };
+        return best;
+    }
 };
 
 fn cloud(c: *Canvas, b: Box, dx: f32, dy: f32, k: f32, fill: u8) void {

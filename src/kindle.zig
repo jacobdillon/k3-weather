@@ -91,8 +91,48 @@ fn openAppend(path: [:0]const u8) ?c.fd_t {
 
 // ------------------------------------------------------------------- wifi
 
+/// wifid, Amazon's wifi service, has died and could not be restarted.
+pub var wifi_service_down = false;
+
+/// Switch wifi on or off through wifid. If wifid doesn't answer it has died,
+/// as it once did mid-run: wifi then stays on, and the kernel refuses to
+/// suspend until the battery is empty. So restart it, and failing that take
+/// the interface down directly.
 pub fn setWifi(on: bool) void {
-    sys.run("lipc-set-prop com.lab126.wifid enable {d}", .{@intFromBool(on)});
+    if (enableWifi(on)) {
+        wifi_service_down = false;
+        return;
+    }
+    // One restart attempt per update is enough: skip it when switching off
+    // if it has just failed when switching on.
+    if (on or !wifi_service_down) {
+        restartWifiService();
+        wifi_service_down = !enableWifi(on);
+        if (!wifi_service_down) return;
+    }
+    _ = sys.run("ifconfig wlan0 {s}", .{if (on) "up" else "down"});
+}
+
+fn enableWifi(on: bool) bool {
+    return sys.run("lipc-set-prop com.lab126.wifid enable {d}", .{@intFromBool(on)});
+}
+
+/// Restart wifid and wait (up to 15 s) until it answers. The init script runs
+/// in the background with its output discarded, so it can't block the app.
+pub fn restartWifiService() void {
+    sys.log("restarting the wifi service", .{});
+    if (!sys.run("[ -x /etc/init.d/wifid ]", .{})) return;
+    _ = sys.run("(/etc/init.d/wifid stop; sleep 1; /etc/init.d/wifid start) </dev/null >/dev/null 2>&1 &", .{});
+    const start = sys.nowMs();
+    sys.sleepMs(3000); // don't mistake the old service for the new one
+    while (sys.nowMs() - start < 15_000) : (sys.sleepMs(1000)) {
+        var buf: [64]u8 = undefined;
+        const state = sys.output("lipc-get-prop com.lab126.wifid cmState 2>/dev/null", &buf) orelse "";
+        if (state.len == 0) continue;
+        sys.log("wifi service is back after {d} ms", .{sys.nowMs() - start});
+        return;
+    }
+    sys.log("wifi service did not come back", .{});
 }
 
 /// After a network failure, with wifi still on: how far the connection got.
@@ -163,6 +203,18 @@ pub fn suspendFor(seconds: i64) !void {
     }
 }
 
+/// After a refused suspend: what the kernel said about it, such as which
+/// driver or process held it up. MAC addresses are masked.
+pub fn logSuspendFailure() void {
+    var buf: [1024]u8 = undefined;
+    const out = sys.output(
+        \\dmesg | grep -i -e suspend -e freez -e 'PM:' | tail -n 8 |
+        \\sed 's/[0-9A-Fa-f][0-9A-Fa-f]\(:[0-9A-Fa-f][0-9A-Fa-f]\)\{5\}/(mac)/g'
+    , &buf) orelse return;
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    while (lines.next()) |line| sys.log("kernel: {s}", .{line});
+}
+
 fn writeSysfs(path: [:0]const u8, data: []const u8) !void {
     const fd = c.open(path, .{ .ACCMODE = .WRONLY });
     if (fd < 0) return errnoError(path);
@@ -201,4 +253,16 @@ pub fn logWakeInfo() WakeSource {
     if (std.mem.eql(u8, source, "unknown")) return .unknown;
     if (std.mem.find(u8, source, "Power") != null) return .power_button;
     return .other;
+}
+
+/// Log the CPU's feature flags. "vfp" among them means a build that uses
+/// hardware floating point would run here. (Only this line: /proc/cpuinfo
+/// also holds the serial number.)
+pub fn logCpuFeatures() void {
+    var buf: [2048]u8 = undefined;
+    const info = sys.readFile("/proc/cpuinfo", &buf) catch return;
+    var lines = std.mem.tokenizeScalar(u8, info, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Features")) return sys.log("cpu {s}", .{line});
+    }
 }

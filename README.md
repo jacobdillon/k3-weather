@@ -89,7 +89,7 @@ Everything lives in `extensions/weather/weather.conf`:
 | `QUIET_HOURS` | `02:00-04:30,10:00-16:00` | local time windows with no MBTA updates, comma-separated, up to 4 (see [MBTA departures](#mbta-departures)); empty = off |
 | `EXTRA_ARGS` | | extra command-line options, e.g. `--no-invert` |
 
-With `WIFI_SAVER=1`, the app turns wifi on before each fetch with `lipc-set-prop com.lab126.wifid enable 1`. It retries while the network comes up, which usually takes 8–15 s, then switches wifi off again. It waits up to 60 seconds, or 2 minutes after a failed update, since connections during a flaky spell can take most of a minute. A connection that takes longer than 12 s is logged step by step in `wifi after …s:` lines.
+With `WIFI_SAVER=1`, the app turns wifi on before each fetch with `lipc-set-prop com.lab126.wifid enable 1`. It retries while the network comes up, then switches wifi off again. Rather than waiting on DNS lookups, which block for 5 s when there is no network, it checks for a default route and a DNS server five times a second and fetches as soon as both are there. It waits up to 60 seconds, or 2 minutes after a failed update, since connections during a flaky spell can take most of a minute. A connection that takes longer than 12 s is logged step by step in `wifi after …s:` lines.
 
 ## Sleep mode
 
@@ -100,7 +100,7 @@ By default (`SLEEP=1`), the app suspends the Kindle between refreshes and wakes 
 
 The next refresh is due one period after the previous one *started*, so the 20–25 s spent waking, reconnecting and fetching doesn't add to every cycle. In testing, the RTC woke the Kindle within 1–2 s of the requested time.
 
-The forecast stays on screen while the Kindle is suspended, because e-ink keeps its image without power. powerd stays out of it: the stock UI remains paused and `preventScreenSaver` remains 1, so the Kindle never shows its own screensaver. After every wake, the log records the kernel's wake source. If the kernel refuses to suspend, the log says why, and the app stays awake for that cycle.
+The forecast stays on screen while the Kindle is suspended, because e-ink keeps its image without power. powerd stays out of it: the stock UI remains paused and `preventScreenSaver` remains 1, so the Kindle never shows its own screensaver. After every wake, the log records the kernel's wake source. If the kernel refuses to suspend, see [below](#when-the-kindle-wont-sleep).
 
 Measured on one Kindle 3 with the wifi saver on and 5-minute MBTA refreshes:
 
@@ -110,7 +110,18 @@ Measured on one Kindle 3 with the wifi saver on and 5-minute MBTA refreshes:
 | Sleep mode, no quiet hours | about 0.6%/h | about 5–6 days |
 | Sleep mode with the default quiet hours | about 0.4%/h | about 8 days |
 
-Most of the sleep-mode drain is the wake-ups themselves, each with an 8–11 s wifi reconnect. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to 2 minutes.
+These figures are from before icon drawing was sped up and the wifi check was changed, in December 2026. Most of the sleep-mode drain is the wake-ups themselves: the wifi reconnect, and drawing the screen. Drawing is pure CPU work without hardware floating point, so it is easy to make expensive: the overcast icon used to take 9 s, and overcast hours drained 0.93%/h against 0.52%/h for clear ones. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to 2 minutes.
+
+### When the Kindle won't sleep
+
+Awake, the Kindle empties its battery in about a day, so the app works through these steps when the kernel refuses to suspend:
+
+1. It tries three times, 2 s apart. That clears most refusals.
+2. It logs what the kernel said (`kernel:` lines), and tries again after 15 s.
+3. It restarts wifid, Amazon's wifi service. wifid once died mid-run, which left wifi on and blocked every suspend until the battery was empty. If wifid stops answering, the app also restarts it straight away.
+4. After four rounds, the status line says `Not sleeping, draining battery: restart Kindle`, and the app keeps trying every minute.
+
+To restart the Kindle, hold the power switch for about 20 seconds. Then start Weather from KUAL again.
 
 **Why not powerd?** The usual Kindle approach is to set powerd's `rtcWakeup` property during its brief `readyToSuspend` state. On the Kindle 3, that didn't work:
 
@@ -149,7 +160,7 @@ Some technical details:
 
 The log is `extensions/weather/weather.log`.
 
-- **What's in it:** every line has a timestamp, and each start adds a `=== … start (SLEEP=… …)` marker. The log carries on across runs, and moves to `weather.log.old` once it passes 200 KB. `battery.csv` works the same way, rotating to `battery.csv.old` at 512 KB, which is about a month of 5-minute rows. Fetches (with wifi connection times), MBTA requests, key presses (with key codes) and sleep/wake events are all logged.
+- **What's in it:** every line has a timestamp, and each start adds a `=== … start (SLEEP=… …)` marker. The log carries on across runs. If it has passed 200 KB when the app starts, it moves to `weather.log.1`, and up to five older logs are kept. `battery.csv` rotates to `battery.csv.old` at 512 KB, which is about a month of 5-minute rows. Fetches (with wifi connection times), MBTA requests, key presses (with key codes) and sleep/wake events are all logged.
 - **The screen looks like a photo negative:** set `EXTRA_ARGS="--no-invert"`. The Kindle 3's 4-bit framebuffer stores white as 0, and the app assumes that by default.
 - **The image is drawn but the screen never changes:** the app tries the `FBIO_EINK_UPDATE_DISPLAY` ioctl first, then `/proc/eink_fb/update_display`. Check the log for errors.
 - **Home doesn't exit:** look up the key code in the log, and add it to the `.quit` case in `Inputs.wait` in `src/main.zig`.

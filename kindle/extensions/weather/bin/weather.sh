@@ -52,9 +52,14 @@ run)
     done
     [ -n "$QUIET_HOURS" ] && set -- "$@" --quiet-hours "$QUIET_HOURS"
 
-    # Keep logs across runs (one previous file), so a failed run is not lost
-    # when the display is restarted.
-    if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 200000 ]; then mv "$LOG" "$LOG.old"; fi
+    # Keep logs across runs, plus five older files (.1 is the newest), so a
+    # bad run can still be looked into a few charges later.
+    if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 200000 ]; then
+        for i in 4 3 2 1; do
+            [ -f "$LOG.$i" ] && mv "$LOG.$i" "$LOG.$((i + 1))"
+        done
+        mv "$LOG" "$LOG.1"
+    fi
     echo "=== $(date) start (SLEEP=$SLEEP WIFI_SAVER=$WIFI_SAVER VIEW=$VIEW)" >>"$LOG"
 
     "$EXT/bin/k3-weather" --lat "$LAT" --lon "$LON" --name "$NAME" \

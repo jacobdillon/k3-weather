@@ -79,7 +79,7 @@ pub const Framebuffer = struct {
     pub fn open(path: [:0]const u8, invert: ?bool) !Framebuffer {
         if (std.mem.eql(u8, path, "none"))
             return .{ .fd = -1, .mem = undefined, .len = 0, .xres = 0, .yres = 0, .bpp = 8, .stride = 0, .invert = false };
-        const fd = c.open(path, .{ .ACCMODE = .RDWR });
+        const fd = c.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true });
         if (fd < 0) return error.FbOpen;
         errdefer _ = c.close(fd);
         var vinfo: FbVarScreeninfo = undefined;

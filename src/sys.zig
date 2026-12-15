@@ -61,11 +61,13 @@ extern "c" fn popen(cmd: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn pclose(f: *anyopaque) c_int;
 extern "c" fn fread(ptr: [*]u8, size: usize, n: usize, f: *anyopaque) usize;
 
-/// Run a shell command, logging if it fails.
-pub fn run(comptime fmt: []const u8, args: anytype) void {
+/// Run a shell command, logging if it fails. Returns whether it succeeded.
+pub fn run(comptime fmt: []const u8, args: anytype) bool {
     var buf: [320]u8 = undefined;
-    const cmd = std.mem.printSentinel(&buf, fmt, args, 0) catch return;
-    if (system(cmd) != 0) log("'{s}' failed", .{cmd});
+    const cmd = std.mem.printSentinel(&buf, fmt, args, 0) catch return false;
+    if (system(cmd) == 0) return true;
+    log("'{s}' failed", .{cmd});
+    return false;
 }
 
 /// Run a shell command and return (up to `buf.len` bytes of) its stdout.

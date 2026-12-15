@@ -35,7 +35,9 @@ pub const Canvas = struct {
     }
 
     /// Fill any shape exposing `bbox() [4]f32` and `inside(x, y) bool`,
-    /// using 4x4 supersampling for anti-aliasing.
+    /// using 4x4 supersampling for anti-aliasing. Shapes that also expose
+    /// `covers(x, y) Cover` are only supersampled along their edges, which
+    /// matters on the Kindle: without it, the overcast icon took 9 s to draw.
     pub fn fill(c: *Canvas, shape: anytype, color: u8) void {
         const bb = shape.bbox();
         const x0: i32 = @max(0, @as(i32, @intFromFloat(@floor(bb[0]))));
@@ -46,6 +48,13 @@ pub const Canvas = struct {
         while (y < y1) : (y += 1) {
             var x = x0;
             while (x < x1) : (x += 1) {
+                if (comptime @hasDecl(@TypeOf(shape), "covers")) {
+                    const cover = shape.covers(@as(f32, @floatFromInt(x)) + 0.5, @as(f32, @floatFromInt(y)) + 0.5);
+                    if (cover != .edge) {
+                        if (cover == .full) c.blend(x, y, color, 255);
+                        continue;
+                    }
+                }
                 var n: u32 = 0;
                 var sy: u32 = 0;
                 while (sy < 4) : (sy += 1) {
@@ -72,6 +81,22 @@ pub const Canvas = struct {
 
 // ---------------------------------------------------------------- shapes
 
+/// How much of a pixel a shape covers, judged from the pixel's centre alone.
+pub const Cover = enum {
+    none,
+    /// Might be partly covered: needs supersampling.
+    edge,
+    full,
+
+    /// For the area within `r` of something, given the squared distance from
+    /// it to the pixel's centre. `fill` samples within 0.54 px of the centre.
+    fn of(dist2: f32, r: f32) Cover {
+        const reach = 0.54;
+        if (dist2 > (r + reach) * (r + reach)) return .none;
+        return if (r > reach and dist2 < (r - reach) * (r - reach)) .full else .edge;
+    }
+};
+
 pub const Circle = struct {
     cx: f32,
     cy: f32,
@@ -81,9 +106,15 @@ pub const Circle = struct {
         return .{ s.cx - s.r, s.cy - s.r, s.cx + s.r, s.cy + s.r };
     }
     pub fn inside(s: Circle, x: f32, y: f32) bool {
+        return s.dist2(x, y) <= s.r * s.r;
+    }
+    pub fn covers(s: Circle, x: f32, y: f32) Cover {
+        return .of(s.dist2(x, y), s.r);
+    }
+    fn dist2(s: Circle, x: f32, y: f32) f32 {
         const dx = x - s.cx;
         const dy = y - s.cy;
-        return dx * dx + dy * dy <= s.r * s.r;
+        return dx * dx + dy * dy;
     }
 };
 
@@ -99,6 +130,13 @@ pub const Capsule = struct {
         return .{ @min(s.ax, s.bx) - s.r, @min(s.ay, s.by) - s.r, @max(s.ax, s.bx) + s.r, @max(s.ay, s.by) + s.r };
     }
     pub fn inside(s: Capsule, x: f32, y: f32) bool {
+        return s.dist2(x, y) <= s.r * s.r;
+    }
+    pub fn covers(s: Capsule, x: f32, y: f32) Cover {
+        return .of(s.dist2(x, y), s.r);
+    }
+    /// Squared distance from (x, y) to the segment.
+    fn dist2(s: Capsule, x: f32, y: f32) f32 {
         const px = x - s.ax;
         const py = y - s.ay;
         const dx = s.bx - s.ax;
@@ -107,7 +145,7 @@ pub const Capsule = struct {
         const t = if (len2 == 0) 0 else std.math.clamp((px * dx + py * dy) / len2, 0, 1);
         const ex = px - dx * t;
         const ey = py - dy * t;
-        return ex * ex + ey * ey <= s.r * s.r;
+        return ex * ex + ey * ey;
     }
 };
 
@@ -164,9 +202,22 @@ pub const Crescent = struct {
         return (Circle{ .cx = s.cx, .cy = s.cy, .r = s.r }).bbox();
     }
     pub fn inside(s: Crescent, x: f32, y: f32) bool {
-        const outer = Circle{ .cx = s.cx, .cy = s.cy, .r = s.r };
-        const cut = Circle{ .cx = s.cx + s.r * 0.45, .cy = s.cy - s.r * 0.30, .r = s.r * 0.80 };
-        return outer.inside(x, y) and !cut.inside(x, y);
+        return s.outer().inside(x, y) and !s.cut().inside(x, y);
+    }
+    pub fn covers(s: Crescent, x: f32, y: f32) Cover {
+        const o = s.outer().covers(x, y);
+        if (o == .none) return .none;
+        return switch (s.cut().covers(x, y)) {
+            .full => .none,
+            .edge => .edge,
+            .none => o,
+        };
+    }
+    fn outer(s: Crescent) Circle {
+        return .{ .cx = s.cx, .cy = s.cy, .r = s.r };
+    }
+    fn cut(s: Crescent) Circle {
+        return .{ .cx = s.cx + s.r * 0.45, .cy = s.cy - s.r * 0.30, .r = s.r * 0.80 };
     }
 };
 

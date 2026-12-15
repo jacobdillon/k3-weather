@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const c = std.c;
+const sys = @import("sys.zig");
 const tls = std.crypto.tls;
 const Certificate = std.crypto.Certificate;
 const Io = std.Io;
@@ -231,6 +232,44 @@ const FdWriter = struct {
         };
     }
 };
+
+// ------------------------------------------------------------- readiness
+
+/// Whether there is a default route yet. Cheap enough to poll, unlike a DNS
+/// lookup, which blocks for 5 s when there is no network.
+pub fn hasDefaultRoute() bool {
+    var buf: [2048]u8 = undefined;
+    return defaultRouteIn(sys.readFile("/proc/net/route", &buf) catch return false);
+}
+
+/// `table` is /proc/net/route: "Iface Destination Gateway ...", with
+/// addresses in hex. The default route's destination is 0.0.0.0.
+fn defaultRouteIn(table: []const u8) bool {
+    var lines = std.mem.tokenizeScalar(u8, table, '\n');
+    while (lines.next()) |line| {
+        var cols = std.mem.tokenizeAny(u8, line, "\t ");
+        _ = cols.next() orelse continue;
+        if (std.mem.eql(u8, cols.next() orelse continue, "00000000")) return true;
+    }
+    return false;
+}
+
+test defaultRouteIn {
+    const header = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+    const subnet = "wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+    const default = "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+    try std.testing.expect(!defaultRouteIn(""));
+    try std.testing.expect(!defaultRouteIn(header));
+    try std.testing.expect(!defaultRouteIn(header ++ subnet));
+    try std.testing.expect(defaultRouteIn(header ++ subnet ++ default));
+}
+
+/// Whether DHCP has set a DNS server yet.
+pub fn hasNameserver() bool {
+    var buf: [1024]u8 = undefined;
+    const conf = sys.readFile("/etc/resolv.conf", &buf) catch return false;
+    return std.mem.find(u8, conf, "nameserver") != null;
+}
 
 // ---------------------------------------------------------------- shared
 
