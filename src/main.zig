@@ -431,7 +431,16 @@ const App = struct {
             return w;
         }
         if (app.cfg.wifi_saver) kindle.setWifi(true);
-        defer if (app.cfg.wifi_saver) kindle.setWifi(false);
+        const result = app.fetchOnline();
+        if (app.cfg.wifi_saver) {
+            if (result) |_| kindle.letWifiFinish(3000) else |_| {}
+            kindle.setWifi(false);
+        }
+        return result;
+    }
+
+    /// The forecast, plus MBTA if live, with the network on.
+    fn fetchOnline(app: *App) !Weather {
         const result = app.fetchForecast();
         app.noteZone(result);
         // `result` has been parsed out of net_buf, so the buffer is free again.
@@ -439,7 +448,7 @@ const App = struct {
             if (app.mbtaLive()) app.board.refresh(&net_buf);
         } else |e| switch (e) {
             error.Resolve, error.Connect, error.Timeout => {
-                // Snapshot now: wifi is switched off as this function returns.
+                // Snapshot now, before wifi is switched off.
                 kindle.logNetwork();
                 // Without a network, MBTA would only fail too, after more radio time.
                 if (app.mbtaLive()) log("no network; skipping MBTA", .{});
@@ -658,18 +667,27 @@ const App = struct {
         return true;
     }
 
-    /// The kernel refused to suspend. Escalate: log its reason, restart the
-    /// wifi service (the usual culprit), then ask for help on screen. Returns
-    /// the seconds to wait before trying again.
+    /// The kernel refused to suspend. Escalate: log its reason, try again,
+    /// then switch wifi on and off once more, then ask for help on screen.
+    /// Returns the seconds to wait before trying again.
     fn suspendFailed(app: *App) i64 {
         app.sleep_fails += 1;
         if (app.sleep_fails == 1) kindle.logSuspendFailure();
-        if (app.cfg.wifi_saver and (app.sleep_fails == 2 or app.sleep_fails % 20 == 0)) {
-            kindle.restartWifiService();
-            kindle.setWifi(false);
-        }
+        if (app.cfg.wifi_saver and (app.sleep_fails == 2 or app.sleep_fails % 10 == 0)) cycleWifi();
         if (app.sleep_fails == sleep_fails_warn) app.showNote(app.warning().?.note);
         return if (app.sleep_fails < sleep_fails_warn) 15 else 60;
+    }
+
+    /// The usual refusal is the wifi driver's ("Could not suspend device
+    /// ar6000"). The old build cleared it, by accident, by staying awake
+    /// until the next update switched wifi on and off. Do that now instead.
+    fn cycleWifi() void {
+        log("switching wifi on and off again", .{});
+        kindle.setWifi(true);
+        var connect = Connecting{ .start = sys.nowMs(), .limit_ms = 10_000 };
+        connect.wait();
+        if (connect.up_ms >= 0) kindle.letWifiFinish(3000);
+        kindle.setWifi(false);
     }
 
     /// The power switch woke us: drop keys pressed while asleep and show that

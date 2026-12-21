@@ -9,7 +9,9 @@ pub fn build(b: *std.Build) void {
     const kindle_target = b.resolveTargetQuery(.{
         .cpu_arch = .arm,
         .os_tag = .linux,
-        .abi = .musleabi,
+        // Hard float: the i.MX35's VFP unit draws the icons several times
+        // faster than software floating point (the K3's cpuinfo lists vfp).
+        .abi = .musleabihf,
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.arm1136jf_s },
     });
 

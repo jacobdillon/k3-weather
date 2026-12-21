@@ -19,7 +19,7 @@ A full-screen weather and transit display for a jailbroken Kindle 3 (Keyboard), 
 - **Battery:** a battery indicator under the header turns bold with "charge me" at 30% or below. `battery.csv` logs the level at every refresh.
 - **Power saving:** by default the Kindle is suspended between refreshes and woken by its RTC alarm, and wifi is only on while fetching.
 - **No API keys.** Open-Meteo is fetched over plain HTTP, so the Kindle's outdated TLS stack doesn't matter. MBTA is fetched over HTTPS with Zig's own TLS client.
-- **A single static ARM binary** (musl, soft-float, ARM1136). The Kindle needs nothing beyond a jailbreak and KUAL.
+- **A single static ARM binary** (musl, hard-float, ARM1136). The Kindle needs nothing beyond a jailbreak and KUAL.
 
 ## Build
 
@@ -110,7 +110,7 @@ Measured on one Kindle 3 with the wifi saver on and 5-minute MBTA refreshes:
 | Sleep mode, no quiet hours | about 0.6%/h | about 5–6 days |
 | Sleep mode with the default quiet hours | about 0.4%/h | about 8 days |
 
-These figures are from before icon drawing was sped up and the wifi check was changed, in December 2026. Most of the sleep-mode drain is the wake-ups themselves: the wifi reconnect, and drawing the screen. Drawing is pure CPU work without hardware floating point, so it is easy to make expensive: the overcast icon used to take 9 s, and overcast hours drained 0.93%/h against 0.52%/h for clear ones. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to 2 minutes.
+Most of the sleep-mode drain is the wake-ups themselves: the wifi reconnect, and drawing the screen. Drawing used to be the costly part on cloudy days. The overcast icon took 12 s of software floating point, and overcast hours drained 0.93%/h against 0.52%/h for clear ones. In December 2026, drawing only the edges of shapes carefully brought that to under 3 s and 0.61%/h, and the app now also uses the hardware floating-point unit. A flaky network costs far more than a good one, because each failed attempt keeps the radio on for up to 2 minutes.
 
 ### When the Kindle won't sleep
 
@@ -118,8 +118,10 @@ Awake, the Kindle empties its battery in about a day, so the app works through t
 
 1. It tries three times, 2 s apart. That clears most refusals.
 2. It logs what the kernel said (`kernel:` lines), and tries again after 15 s.
-3. It restarts wifid, Amazon's wifi service. wifid once died mid-run, which left wifi on and blocked every suspend until the battery was empty. If wifid stops answering, the app also restarts it straight away.
-4. After four rounds, the status line says `Not sleeping, draining battery: restart Kindle`, and the app keeps trying every minute.
+3. It switches wifi on and off once more. The usual refusal is the wifi driver's (`Could not suspend device ar6000`), and a fresh on/off cycle clears it.
+4. After four rounds, the status line says `Not sleeping, draining battery: restart Kindle`, and the app keeps trying every minute, with another wifi cycle every 10 tries.
+
+Separately, wifid, Amazon's wifi service, sometimes crashes. It then stops answering, which leaves wifi on and blocks suspend. When that happens the app restarts wifid and waits up to a minute for it, which brought the network back within about 30 s. It restarts wifid at most once every 10 minutes, and never while it still answers: restarting a working wifid twice in a row once left the Kindle without wifi hardware until it was rebooted.
 
 To restart the Kindle, hold the power switch for about 20 seconds. Then start Weather from KUAL again.
 

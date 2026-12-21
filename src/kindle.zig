@@ -91,48 +91,86 @@ fn openAppend(path: [:0]const u8) ?c.fd_t {
 
 // ------------------------------------------------------------------- wifi
 
-/// wifid, Amazon's wifi service, has died and could not be restarted.
+/// wifid, Amazon's wifi service, stopped answering and restarting it didn't
+/// help.
 pub var wifi_service_down = false;
 
-/// Switch wifi on or off through wifid. If wifid doesn't answer it has died,
-/// as it once did mid-run: wifi then stays on, and the kernel refuses to
-/// suspend until the battery is empty. So restart it, and failing that take
-/// the interface down directly.
+/// When wifid was last restarted (wall-clock seconds), to space restarts out.
+var last_restart: i64 = 0;
+
+/// Switch wifi on or off through wifid. wifid sometimes crashes: it then
+/// stops answering, wifi stays on, and the kernel refuses to suspend. So
+/// restart it, but at most once every 10 minutes, and never one that still
+/// answers: restarting wifid twice in quick succession once left the Kindle
+/// without wifi hardware until it was rebooted.
 pub fn setWifi(on: bool) void {
     if (enableWifi(on)) {
         wifi_service_down = false;
         return;
     }
-    // One restart attempt per update is enough: skip it when switching off
-    // if it has just failed when switching on.
-    if (on or !wifi_service_down) {
-        restartWifiService();
-        wifi_service_down = !enableWifi(on);
-        if (!wifi_service_down) return;
+    if (sys.realtimeSec() - last_restart < 600) {
+        wifi_service_down = true;
+        return;
     }
-    _ = sys.run("ifconfig wlan0 {s}", .{if (on) "up" else "down"});
+    restartWifiService();
+    wifi_service_down = !enableWifi(on);
 }
 
 fn enableWifi(on: bool) bool {
     return sys.run("lipc-set-prop com.lab126.wifid enable {d}", .{@intFromBool(on)});
 }
 
-/// Restart wifid and wait (up to 15 s) until it answers. The init script runs
-/// in the background with its output discarded, so it can't block the app.
-pub fn restartWifiService() void {
+/// wifid's connection state ("CONNECTED", "PENDING", "NA"...), or "" when
+/// it doesn't answer.
+fn wifiServiceState(buf: []u8) []const u8 {
+    const out = sys.output("lipc-get-prop com.lab126.wifid cmState 2>/dev/null && echo .", buf) orelse return "";
+    const trimmed = std.mem.trim(u8, out, " \r\n");
+    // The trailing "." only appears when lipc-get-prop succeeded.
+    if (!std.mem.endsWith(u8, trimmed, ".")) return "";
+    return std.mem.trim(u8, trimmed[0 .. trimmed.len - 1], " \r\n");
+}
+
+/// Restart wifid and wait up to a minute for it to answer: after a crash the
+/// wifi hardware took about 30 s to come back. The init script runs in the
+/// background with its output discarded, so it can't block the app.
+fn restartWifiService() void {
+    last_restart = sys.realtimeSec();
     sys.log("restarting the wifi service", .{});
     if (!sys.run("[ -x /etc/init.d/wifid ]", .{})) return;
     _ = sys.run("(/etc/init.d/wifid stop; sleep 1; /etc/init.d/wifid start) </dev/null >/dev/null 2>&1 &", .{});
     const start = sys.nowMs();
-    sys.sleepMs(3000); // don't mistake the old service for the new one
-    while (sys.nowMs() - start < 15_000) : (sys.sleepMs(1000)) {
+    sys.sleepMs(3000); // let the script stop the old service first
+    while (sys.nowMs() - start < 60_000) : (sys.sleepMs(2000)) {
         var buf: [64]u8 = undefined;
-        const state = sys.output("lipc-get-prop com.lab126.wifid cmState 2>/dev/null", &buf) orelse "";
+        const state = wifiServiceState(&buf);
         if (state.len == 0) continue;
-        sys.log("wifi service is back after {d} ms", .{sys.nowMs() - start});
+        sys.log("wifi service answers again after {d} ms ({s})", .{ sys.nowMs() - start, state });
         return;
     }
-    sys.log("wifi service did not come back", .{});
+    sys.log("wifi service did not answer within a minute", .{});
+}
+
+/// Before switching wifi off after a successful fetch, give wifid up to
+/// `max_ms` to report CONNECTED. The network is usable a second or so
+/// before that, and switching off mid-way seems to leave wifid unready, or
+/// crashed, on later wake-ups. Logs only when it had to wait.
+pub fn letWifiFinish(max_ms: i64) void {
+    const start = sys.nowMs();
+    var waited = false;
+    while (true) : (sys.sleepMs(250)) {
+        var buf: [64]u8 = undefined;
+        const state = wifiServiceState(&buf);
+        const elapsed = sys.nowMs() - start;
+        if (std.mem.eql(u8, state, "CONNECTED")) {
+            if (waited) sys.log("waited {d} ms for wifi to finish connecting", .{elapsed});
+            return;
+        }
+        if (elapsed >= max_ms) {
+            sys.log("switching wifi off while it is {s}", .{if (state.len > 0) state else "not answering"});
+            return;
+        }
+        waited = true;
+    }
 }
 
 /// After a network failure, with wifi still on: how far the connection got.
