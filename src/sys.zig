@@ -42,6 +42,23 @@ pub fn sleepMs(ms: c_int) void {
     _ = c.poll(&[0]c.pollfd{}, 0, ms);
 }
 
+/// Run by `pause` between sleeps. main sets it to act on keys pressed in
+/// the middle of an update, so Home works while wifi is still connecting.
+pub var on_pause: *const fn () void = struct {
+    fn none() void {}
+}.none;
+
+/// Sleep inside a long wait (wifi connecting, a fetch retry), then let the
+/// app look at its keys.
+pub fn pause(ms: c_int) void {
+    sleepMs(ms);
+    on_pause();
+}
+
+pub fn exists(path: [:0]const u8) bool {
+    return c.access(path, c.F_OK) == 0;
+}
+
 /// Read up to `buf.len` bytes of a file.
 pub fn readFile(path: [:0]const u8, buf: []u8) ![]u8 {
     const fd = c.open(path, .{ .ACCMODE = .RDONLY });

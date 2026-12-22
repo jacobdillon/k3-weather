@@ -28,7 +28,7 @@ Requires a Zig master build (0.18-dev). With Nix, `nix develop` gives you a shel
 ```sh
 zig build --release=small   # Kindle build: a ready-to-copy KUAL extension in zig-out/extensions/weather/
 zig build test              # unit tests
-test/sim.sh                 # sleep and wifi recovery, on the Kindle build under qemu-arm (about 2 minutes)
+test/sim.sh                 # sleep, wifi recovery and keys, on the Kindle build under qemu-arm (about 2 minutes)
 ```
 
 Preview on your desktop, with no Kindle needed:
@@ -59,10 +59,10 @@ sh /mnt/us/extensions/weather/bin/weather.sh start   # or: stop
 | Key | Action |
 | --- | --- |
 | Home or Back | exit and return to the normal Kindle UI. Press a key once more if the old screen doesn't repaint. |
-| M | switch the bottom half between the next two days and MBTA departures (only when MBTA rows are configured) |
+| M | switch the bottom half between the next two days and MBTA departures, straight away, with the data already fetched (only when MBTA rows are configured) |
 | Any other key | refresh now |
 
-In sleep mode (the default), keys only work while the Kindle is awake. Slide the power switch to wake it. The status line then says "Awake: …", and you have a minute to press a key before it sleeps again.
+In sleep mode (the default), keys only work while the Kindle is awake. Slide the power switch to wake it. The status line then says "Awake: …", the app refreshes, and you have a minute after that to press a key before it sleeps again. Home and M work during the refresh too: Home exits at once, even while wifi is still connecting.
 
 While the display runs, the launcher:
 
@@ -97,7 +97,7 @@ With `WIFI_SAVER=1`, the app turns wifi on before each fetch with `lipc-set-prop
 By default (`SLEEP=1`), the app suspends the Kindle between refreshes and wakes it with the RTC alarm, the way [kindle-dash](https://github.com/pascalw/kindle-dash) does on the Kindle 4:
 
 1. It writes the number of seconds until the next refresh to `/sys/devices/platform/mxc_rtc.0/wakeup_enable`, which belongs to Amazon's RTC driver.
-2. It writes `mem` to `/sys/power/state`. That write returns when the RTC alarm, or the power switch, wakes the Kindle.
+2. It waits for the wifi driver to let go, since the kernel refuses to suspend until it has (up to a second or two after wifi is switched off). Then it writes `mem` to `/sys/power/state`. That write returns when the RTC alarm, or the power switch, wakes the Kindle.
 
 The next refresh is due one period after the previous one *started*, so the 10–15 s spent waking, reconnecting and fetching doesn't add to every cycle. In testing, the RTC woke the Kindle within 1–2 s of the requested time.
 
@@ -166,7 +166,7 @@ The log is `extensions/weather/weather.log`.
 - **What's in it:** every line has a timestamp, and each start adds a `=== … start (SLEEP=… …)` marker. The log carries on across runs. If it has passed 200 KB when the app starts, it moves to `weather.log.1`, and up to five older logs are kept. `battery.csv` rotates to `battery.csv.old` at 512 KB, which is about a month of 5-minute rows. Each update gets one line: what was shown, then how long each part took (`network` is wifi on until the network was usable, then the forecast, the MBTA requests, switching wifi off, and drawing). Failures, key presses (with key codes) and sleep/wake events are logged too.
 - **The screen looks like a photo negative:** set `EXTRA_ARGS="--no-invert"`. The Kindle 3's 4-bit framebuffer stores white as 0, and the app assumes that by default.
 - **The image is drawn but the screen never changes:** the app tries the `FBIO_EINK_UPDATE_DISPLAY` ioctl first, then `/proc/eink_fb/update_display`. Check the log for errors.
-- **Home doesn't exit:** look up the key code in the log, and add it to the `.quit` case in `Inputs.wait` in `src/main.zig`.
+- **Home doesn't exit:** look up the key code in the log, and add it to the `.quit` case in `Inputs.pressed` in `src/main.zig`.
 - **`No data yet (Resolve)` or `OFFLINE (Resolve)`:** the Kindle couldn't reach the network. If it never worked, connect once from the normal Kindle UI before starting. Otherwise check the `network:` lines logged with each failure: `ip=none` means wifi or DHCP failed, and an address with a working `gateway ping` means your wifi is fine but the internet is down. For slow or failed connections, the `wifi after …s:` lines show where joining stalled: `not associated` means the Kindle couldn't join the access point, and `associated` without `has ip` means DHCP failed.
 - **The battery suddenly drops from about 20% to about 6%:** this is the battery gauge correcting itself, which is typical of an aged battery. It happened on every charge of the Kindle this was tested on, and the Kindle shut down at 4% between 2 and 5 hours later. Treat about 20% as empty, which is why "charge me" appears at 30%.
 
@@ -187,7 +187,7 @@ src/display.zig  einkfb framebuffer output (4/8 bpp) and a PNG writer for previe
 src/ttf.c        shim over vendor/stb_truetype.h
 assets/          DejaVu Sans fonts and MBTA root certificates (embedded in the binary)
 kindle/          KUAL extension: menu, launcher script, config
-test/sim.sh      recovery tests: the Kindle build under qemu-arm, with a fake wifid and a kernel that won't suspend
+test/sim.sh      the Kindle build under qemu-arm, with a fake wifid, kernel and keypad: recovery, keys, suspend timing
 ```
 
 The Kindle 3 runs Linux 2.6.26, which shapes a few choices:

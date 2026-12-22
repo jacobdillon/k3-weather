@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Recovery tests for sleep and wifi, run against the real Kindle binary.
+# Tests for sleep, wifi recovery and keys, run against the real Kindle binary.
 #
-# Each scenario runs the ARM build under qemu-arm in a user namespace, with a
-# fake wifid (lipc-set-prop, lipc-get-prop and /etc/init.d/wifid) and a
-# kernel that refuses to suspend (/sys/power/state is /dev/full). Nothing on
-# the host is changed. Needs qemu-arm (in `nix develop`) and unprivileged
-# user namespaces.
+# Each scenario runs the ARM build under qemu-arm in a user namespace with no
+# network, a fake wifid (lipc-set-prop, lipc-get-prop and /etc/init.d/wifid),
+# a fake kernel (by default it refuses to suspend: /sys/power/state is
+# /dev/full) and, where keys are pressed, a fake keypad. Nothing on the host
+# is changed. Needs qemu-arm (in `nix develop`) and unprivileged user
+# namespaces.
 #
 #   zig build --release=small && test/sim.sh
 #
@@ -64,23 +65,63 @@ cat >"$work/forecast.json" <<'EOF'
   "sunset":["2026-12-21T16:14","2026-12-22T16:15","2026-12-23T16:15"]}}
 EOF
 
-# Runs inside the namespace: fake sysfs, no input devices, fake init script.
+# Runs inside the namespace (no network): fake sysfs, fake init script, and
+# no input devices unless the scenario presses keys. More flags:
+#   sleeps   the kernel suspends (writing /sys/power/state blocks)
+#   instant  the kernel suspends and wakes straight away
+#   bound    the wifi driver is still bound at first, and lets go at 2.5 s
+#   stuck    the wifi driver stays bound
+#   online   fetch the forecast (and fail: there is no network) rather
+#            than read forecast.json
+#   mbta     with an MBTA row, so that M has something to switch to
+#   keys     file of "seconds code" lines: wait, then press that key
 cat >"$work/inner.sh" <<'EOF'
 set -e
 mount -t tmpfs t /sys/power
 mount -t tmpfs t /sys/devices/platform
 mkdir -p /sys/devices/platform/mxc_rtc.0
 touch /sys/devices/platform/mxc_rtc.0/wakeup_enable
-ln -s /dev/full /sys/power/state
 mkfifo "$SIM/sleep"
+if [ -e "$SIM/sleeps" ]; then
+    ln -s "$SIM/sleep" /sys/power/state
+elif [ -e "$SIM/instant" ]; then
+    touch /sys/power/state
+else
+    ln -s /dev/full /sys/power/state
+fi
+mount -t tmpfs t /sys/bus/platform/devices
+if [ -e "$SIM/bound" ] || [ -e "$SIM/stuck" ]; then
+    mkdir -p /sys/bus/platform/devices/ar6000.0/driver
+fi
+if [ -e "$SIM/bound" ]; then
+    (sleep 2.5; rmdir /sys/bus/platform/devices/ar6000.0/driver) &
+fi
 mount -t tmpfs t /dev/input # hide the host's keyboards
+if [ -e "$SIM/keys" ]; then
+    mkfifo /dev/input/event0
+    # Each press is a struct input_event (32-bit ARM): no timestamp, EV_KEY,
+    # the code, value 1. The writer stays open so the reader never sees EOF.
+    (exec 3<>/dev/input/event0
+     while read -r delay code; do
+         sleep "$delay"
+         printf "\0\0\0\0\0\0\0\0\001\0\\$(printf %03o "$code")\0\001\0\0\0" >&3
+     done <"$SIM/keys"
+     sleep "$LIMIT") &
+fi
 mkdir -p "$SIM/etc/init.d"
-cp -L /etc/passwd /etc/group /etc/resolv.conf "$SIM/etc/" 2>/dev/null || true
+cp -L /etc/passwd /etc/group "$SIM/etc/" 2>/dev/null || true
+# Fail lookups at once (there is no network) rather than after DNS timeouts.
+echo "127.0.0.1 localhost api.open-meteo.com api-v3.mbta.com" >"$SIM/etc/hosts"
 cp "$WORK/wifid" "$SIM/etc/init.d/wifid"
 mount --bind "$SIM/etc" /etc
 export PATH="$WORK/bin:$PATH"
-exec timeout "$LIMIT" qemu-arm "$BIN" --fb none --json "$WORK/forecast.json" \
-    --battery 50 --units imperial --wifi-saver --sleep --interval 1800
+set -- --fb none --battery 50 --units imperial --wifi-saver --sleep --interval 1800
+[ -e "$SIM/online" ] || set -- "$@" --json "$WORK/forecast.json"
+[ -e "$SIM/mbta" ] && set -- "$@" --mbta "place-cntsq Red 1 Red to Alewife @ Central"
+start=$(date +%s)
+timeout "$LIMIT" qemu-arm "$BIN" "$@" || true
+echo "sim: exited after $(($(date +%s) - start))s"
+kill $(jobs -p) 2>/dev/null || true
 EOF
 
 run() { # name limit flags...
@@ -89,12 +130,19 @@ run() { # name limit flags...
     local sim="$work/$name"
     mkdir -p "$sim"
     for f in "$@"; do touch "$sim/$f"; done
-    SIM=$sim WORK=$work BIN=$bin LIMIT=$limit unshare -rm sh "$work/inner.sh" >"$sim/log" 2>&1 || true
+    [ -n "${KEYS:-}" ] && printf '%s\n' "$KEYS" >"$sim/keys"
+    SIM=$sim WORK=$work BIN=$bin LIMIT=$limit unshare -rmn sh "$work/inner.sh" >"$sim/log" 2>&1 || true
 }
 
 run driver 60 fixable &
 run crashed 80 dead fixable &
 run broken 140 dead broken &
+run release 20 sleeps bound &
+run stuck 15 instant stuck &
+# M at 4 s, Home at 8 s, in the minute of keys after the first update.
+KEYS=$'4 50\n4 102' run keys 40 sleeps mbta &
+# Home at 4 s, while waiting for a network that never comes.
+KEYS='4 102' run offline 40 sleeps online &
 wait
 
 # ---------------------------------------------------------------- checks
@@ -119,8 +167,23 @@ check broken "restarts wifid only once" [ "$(count broken "restarting the wifi s
 check broken "gives up on wifid" has broken "did not answer within a minute"
 check broken "keeps trying to suspend, once a minute" has broken "suspend failed 4 time(s) in a row; next try in 60s"
 
+# The driver let go about 2 s after the app wanted to suspend.
+let_go=$(sed -n 's/.*wifi driver let go after \([0-9]*\) ms.*/\1/p' "$work/release/log")
+check release "waits for the wifi driver to let go" [ "${let_go:-0}" -ge 500 -a "${let_go:-0}" -le 3000 ]
+check release "then suspends at the first try" [ "$(count release "failed")" = 0 ]
+
+check stuck "gives the driver 3 s, twice" [ "$(count stuck "still bound after 3000 ms")" = 2 ]
+check stuck "then stops waiting" [ "$(count stuck "not waiting for it again")" = 1 -a "$(count stuck "suspending for")" -gt 3 ]
+
+check keys "M switches view without fetching again" [ "$(count keys "updated:")" = 1 -a "$(count keys "awake:")" = 2 ]
+check keys "Home exits" has keys "key code 102"
+check keys "...at once" [ "$(sed -n 's/^sim: exited after \([0-9]*\)s/\1/p' "$work/keys/log")" -le 12 ]
+
+check offline "Home exits while waiting for wifi" has offline "exiting mid-update"
+check offline "...at once" [ "$(sed -n 's/^sim: exited after \([0-9]*\)s/\1/p' "$work/offline/log")" -le 8 ]
+
 if [ "$failed" != 0 ]; then
-    for name in driver crashed broken; do
+    for name in driver crashed broken release stuck keys offline; do
         echo "--- $name"
         cat "$work/$name/log"
     done

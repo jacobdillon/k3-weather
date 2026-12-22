@@ -80,8 +80,8 @@ fn restartService() void {
     if (!sys.run("[ -x /etc/init.d/wifid ]", .{})) return;
     _ = sys.run("(/etc/init.d/wifid stop; sleep 1; /etc/init.d/wifid start) </dev/null >/dev/null 2>&1 &", .{});
     const start = sys.nowMs();
-    sys.sleepMs(3000); // let the script stop the old service first
-    while (sys.nowMs() - start < 60_000) : (sys.sleepMs(2000)) {
+    sys.pause(3000); // let the script stop the old service first
+    while (sys.nowMs() - start < 60_000) : (sys.pause(2000)) {
         var buf: [64]u8 = undefined;
         const state = serviceState(&buf);
         if (state.len == 0) continue;
@@ -98,7 +98,7 @@ fn restartService() void {
 /// logs the state) if wifid never got there.
 pub fn finishConnecting(max_ms: i64) ?i64 {
     const start = sys.nowMs();
-    while (true) : (sys.sleepMs(250)) {
+    while (true) : (sys.pause(250)) {
         var buf: [64]u8 = undefined;
         const state = serviceState(&buf);
         const elapsed = sys.nowMs() - start;
@@ -108,6 +108,30 @@ pub fn finishConnecting(max_ms: i64) ?i64 {
             return null;
         }
     }
+}
+
+/// Consecutive times the wifi driver didn't let go in time.
+var release_timeouts: u32 = 0;
+
+/// The kernel won't suspend while the wifi driver is bound to its device
+/// ("Could not suspend device ar6000.0: error -16"), and after wifi is
+/// switched off the driver takes a moment to let go: suspending straight
+/// away was refused nearly every time. Wait up to `max_ms` for it. Returns
+/// how long that took, or null (and logs) if it is still bound.
+pub fn awaitDriverRelease(max_ms: i64) ?i64 {
+    // Twice in a row means it stays bound here; don't add the wait to
+    // every cycle.
+    if (release_timeouts >= 2) return null;
+    const start = sys.nowMs();
+    while (sys.exists("/sys/bus/platform/devices/ar6000.0/driver")) : (sys.sleepMs(100)) {
+        if (sys.nowMs() - start >= max_ms) {
+            release_timeouts += 1;
+            sys.log("wifi driver still bound after {d} ms{s}", .{ max_ms, if (release_timeouts >= 2) "; not waiting for it again" else "" });
+            return null;
+        }
+    }
+    release_timeouts = 0;
+    return sys.nowMs() - start;
 }
 
 /// Switch wifi on and off once, waiting for it to connect in between. The
@@ -138,7 +162,7 @@ pub const Connecting = struct {
     /// the limit, and lets the fetch try anyway.
     pub fn wait(w: *Connecting) void {
         const give_up = @min(sys.nowMs() + 10_000, w.start + w.limit_ms);
-        while (sys.nowMs() < give_up) : (sys.sleepMs(200)) {
+        while (sys.nowMs() < give_up) : (sys.pause(200)) {
             if (hasDefaultRoute()) {
                 const now = sys.nowMs() - w.start;
                 if (w.up_ms < 0) w.up_ms = now;

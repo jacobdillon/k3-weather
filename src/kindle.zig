@@ -105,18 +105,22 @@ fn openAppend(path: [:0]const u8) ?c.fd_t {
 
 const wakeup_enable = "/sys/devices/platform/mxc_rtc.0/wakeup_enable";
 
+/// Whether a BUSY answer has had its kernel messages logged in this run.
+var logged_busy = false;
+
 /// Suspend for about `seconds`. Returns once the Kindle wakes (timer or
 /// power switch), or an error if the kernel refused to suspend.
 pub fn suspendFor(seconds: i64) !void {
     var buf: [24]u8 = undefined;
     try writeSysfs(wakeup_enable, try std.mem.print(&buf, "{d}", .{seconds}));
-    sys.log("suspending for {d}s", .{seconds});
     // The kernel sometimes answers BUSY (a driver not ready to suspend yet);
     // that clears within seconds, so retry rather than stay awake a cycle.
     var tries: u32 = 1;
     while (true) : (tries += 1) {
         writeSysfs("/sys/power/state", "mem") catch |e| {
             if (e != error.Busy or tries == 3) return e;
+            if (!logged_busy) logSuspendFailure(); // once a run: which driver
+            logged_busy = true;
             sys.sleepMs(2000);
             continue;
         };

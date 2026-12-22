@@ -311,26 +311,32 @@ const Inputs = struct {
         }
     }
 
-    /// Wait up to `ms` for a key press. Home/Back quit, M toggles the view,
-    /// anything else refreshes.
+    /// The keys pressed since the last look, without waiting, as one action
+    /// (.timeout if none): Home/Back quit, M toggles the view, anything else
+    /// refreshes.
+    fn pressed(in: *Inputs) Action {
+        var action: Action = .timeout;
+        for (in.fds[0..in.n]) |pfd| {
+            while (nextKey(pfd.fd)) |code| {
+                log("key code {d}", .{code});
+                action = switch (code) {
+                    KEY_HOME, KEY_BACK, KEY_ESC => .quit,
+                    KEY_M => if (action == .quit) .quit else .toggle,
+                    else => if (action == .timeout) .refresh else action,
+                };
+            }
+        }
+        return action;
+    }
+
+    /// Wait up to `ms` for a key press.
     fn wait(in: *Inputs, ms: i64) Action {
         const deadline = sys.nowMs() + ms;
         while (true) {
+            const action = in.pressed();
+            if (action != .timeout) return action;
             const left = deadline - sys.nowMs();
             if (left <= 0 or c.poll(&in.fds, @intCast(in.n), @intCast(left)) <= 0) return .timeout;
-            var action: Action = .timeout;
-            for (in.fds[0..in.n]) |pfd| {
-                if (pfd.revents & c.POLL.IN == 0) continue;
-                while (nextKey(pfd.fd)) |code| {
-                    log("key code {d}", .{code});
-                    action = switch (code) {
-                        KEY_HOME, KEY_BACK, KEY_ESC => .quit,
-                        KEY_M => if (action == .quit) .quit else .toggle,
-                        else => if (action == .timeout) .refresh else action,
-                    };
-                }
-            }
-            if (action != .timeout) return action;
         }
     }
 };
@@ -365,6 +371,11 @@ const App = struct {
     view: ui.View,
     /// The last forecast fetched successfully.
     weather: ?Weather = null,
+    /// The status line the last update drew, for redrawing after M.
+    status: ui.Status = .ok,
+    /// The user is around (just started, or woke the Kindle with the power
+    /// switch), so keys count, even in the middle of an update.
+    listening: bool = false,
     /// How long the last fetch waited for wifi, or -1 (saver off / failed).
     wifi_ms: i64 = -1,
     /// How long each part of the current update took.
@@ -507,7 +518,7 @@ const App = struct {
                 error.Resolve, error.Connect, error.Timeout => if (!cfg.wifi_saver or sys.nowMs() - start > connect.limit_ms) return err,
                 else => return err,
             }
-            sys.sleepMs(500);
+            sys.pause(500);
         }
     }
 
@@ -538,8 +549,9 @@ const App = struct {
             w.stampNow();
             app.weather = w.*;
             app.fail_streak = 0;
+            app.status = app.warning() orelse .ok;
             const t = sys.nowMs();
-            app.draw(w, app.warning() orelse .ok);
+            app.draw(w, app.status);
             app.times.draw = sys.nowMs() - t;
             app.logUpdate(w);
             app.logBattery("ok");
@@ -548,7 +560,8 @@ const App = struct {
             app.fail_streak += 1;
             log("fetch failed: {s}", .{@errorName(err)});
             app.logBattery(@errorName(err));
-            if (app.weather) |*w| app.draw(w, app.warning() orelse .{ .failed = @errorName(err) }) else {
+            app.status = app.warning() orelse .{ .failed = @errorName(err) };
+            if (app.weather) |*w| app.draw(w, app.status) else {
                 var mb: [96]u8 = undefined;
                 ui.renderMessage(&screen, app.cfg.name, std.mem.print(&mb, "No data yet ({s}), retrying…", .{@errorName(err)}) catch "No data");
             }
@@ -601,15 +614,15 @@ const App = struct {
 
     /// Without --sleep: update, then wait for the period or a key.
     fn runAwake(app: *App) void {
+        app.listening = true;
         while (true) {
             const started = sys.realtimeSec();
-            const ok = app.update();
-            const due = app.nextDue(started, ok);
-            switch (app.inputs.wait((due - sys.realtimeSec()) * 1000)) {
+            const due = app.nextDue(started, app.update());
+            while (true) switch (app.inputs.wait((due - sys.realtimeSec()) * 1000)) {
                 .quit => return,
-                .toggle => app.view = app.view.other(),
-                .refresh, .timeout => {},
-            }
+                .toggle => app.switchView(app.status),
+                .refresh, .timeout => break,
+            };
         }
     }
 
@@ -618,46 +631,46 @@ const App = struct {
     /// Kindle until the next update is due.
     fn runAsleep(app: *App) void {
         var due: i64 = 0; // wall-clock time the next update is due
-        var user_awake = true; // just started: offer the key window
-        // M was pressed: presses during that refresh are impatient repeats,
-        // not a request to switch back.
-        var drain_after_update = false;
+        // Just started, so the user is around. (Without input devices, e.g.
+        // testing under qemu, there are no keys to wait for.)
+        app.listening = app.inputs.n > 0;
 
         while (true) {
             if (sys.realtimeSec() >= due - 30) { // close enough: update now rather than sleep again
                 const started = sys.realtimeSec();
-                const ok = app.update();
-                if (drain_after_update) app.inputs.drain("pressed while switching views");
-                drain_after_update = false;
-                due = app.nextDue(started, ok);
+                due = app.nextDue(started, app.update());
             }
 
-            // Without input devices (e.g. testing under qemu) there are no keys to wait for.
-            if (user_awake and app.inputs.n == 0) user_awake = false;
-            if (user_awake) {
+            if (app.listening) {
                 log("awake: Home exits, M switches view, other keys refresh; sleeping in 60 s", .{});
-                const action = app.inputs.wait(60_000);
-                if (action == .quit) return;
-                if (action != .timeout) {
-                    drain_after_update = app.startRefresh(action);
-                    due = 0;
-                    continue;
+                switch (app.inputs.wait(60_000)) {
+                    .quit => return,
+                    .toggle => app.switchView(app.status),
+                    .refresh => due = 0,
+                    .timeout => app.listening = false,
                 }
-                user_awake = false;
+                if (app.listening) continue;
             }
 
             const asked = @max(60, due - sys.realtimeSec());
+            // Wifi was switched off a moment ago, and the kernel refuses to
+            // suspend until its driver has let go.
+            const waited: i64 = if (app.cfg.wifi_saver) wifi.awaitDriverRelease(3000) orelse 0 else 0;
+            if (waited > 0)
+                log("suspending for {d}s (wifi driver let go after {d} ms)", .{ asked, waited })
+            else
+                log("suspending for {d}s", .{asked});
             const start = sys.realtimeSec();
             kindle.suspendFor(asked) catch {
                 // Staying awake costs about 4% of battery an hour, so keep
                 // trying rather than wait for the next update.
                 const retry = @min(asked, app.suspendFailed());
                 log("suspend failed {d} time(s) in a row; next try in {d}s", .{ app.sleep_fails, retry });
-                const action = app.inputs.wait(retry * 1000);
-                if (action == .quit) return;
-                if (action != .timeout) {
-                    drain_after_update = app.startRefresh(action);
-                    due = 0;
+                switch (app.inputs.wait(retry * 1000)) {
+                    .quit => return,
+                    .toggle => app.switchView(app.status),
+                    .refresh => due = 0,
+                    .timeout => {},
                 }
                 continue;
             };
@@ -671,19 +684,19 @@ const App = struct {
             if (wake.byPowerSwitch()) {
                 log("woken by the power switch after {d}s (asked {d}s)", .{ slept, asked });
                 app.wokenBySwitch();
-                user_awake = true;
                 due = 0;
             } else log("woke after {d}s (asked {d}s, {s})", .{ slept, asked, wake.source });
         }
     }
 
-    /// A key asked for an update: switch the view first if it was M. Returns
-    /// whether to ignore keys pressed during that update.
-    fn startRefresh(app: *App, action: Inputs.Action) bool {
-        if (action != .toggle) return false;
+    /// M: switch the bottom half straight away, redrawing what is already
+    /// known with `status`. (Fetching first took 10 s or more.)
+    fn switchView(app: *App, status: ui.Status) void {
+        if (!app.hasMbta()) return;
         app.view = app.view.other();
-        app.showNote("Updating…");
-        return true;
+        const w = app.weather orelse return;
+        app.draw(&w, status);
+        app.fb.show(&screen);
     }
 
     /// The kernel refused to suspend. Escalate: log its reason, try again,
@@ -701,6 +714,7 @@ const App = struct {
     /// we are listening (keys pressed from here on count, even mid-refresh).
     fn wokenBySwitch(app: *App) void {
         app.inputs.drain("pressed while asleep");
+        app.listening = true;
         app.showNote(if (!app.hasMbta())
             "Awake: Home to exit"
         else if (app.view == .mbta)
@@ -709,6 +723,27 @@ const App = struct {
             "Awake: M for MBTA, Home to exit");
     }
 };
+
+/// The app, for `keysMidUpdate`.
+var running: ?*App = null;
+
+/// sys.on_pause: while the user is around, act on keys pressed in the
+/// middle of an update (mostly while wifi connects) instead of after it,
+/// which made Home wait for up to a minute when wifi was slow.
+fn keysMidUpdate() void {
+    const app = running orelse return;
+    if (!app.listening) return;
+    switch (app.inputs.pressed()) {
+        .quit => {
+            // Nothing to undo: weather.sh switches wifi back on and resumes
+            // the stock UI once we exit.
+            log("exiting mid-update", .{});
+            std.process.exit(0);
+        },
+        .toggle => app.switchView(.{ .note = "Updating…" }),
+        .refresh, .timeout => {}, // already updating
+    }
+}
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const cfg = parseArgs(init.args.vector);
@@ -734,6 +769,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     app.fb = try display.Framebuffer.open(cfg.fb, cfg.invert);
     log("framebuffer {d}x{d} {d}bpp stride {d} invert={}", .{ app.fb.xres, app.fb.yres, app.fb.bpp, app.fb.stride, app.fb.invert });
     app.inputs = Inputs.open();
+    running = &app;
+    sys.on_pause = keysMidUpdate;
     kindle.logCpuFeatures();
 
     ui.renderMessage(&screen, cfg.name, "Fetching weather…");
