@@ -50,6 +50,9 @@ pub const Board = struct {
     utc_offset: ?i64 = null,
     /// Rows whose stop is confirmed to exist, so each stop is looked up once.
     stop_ok: [max_lines]bool = @splat(false),
+    /// Requests made by the last refresh, and how long it took (ms).
+    last_requests: u32 = 0,
+    last_ms: i64 = 0,
 
     /// Add a "STOP ROUTE DIRECTION LABEL" row.
     pub fn add(b: *Board, spec: []const u8) !void {
@@ -62,33 +65,42 @@ pub const Board = struct {
         return b.lines[0..b.n];
     }
 
-    /// Fetch every row. Rows on the same stop and route (e.g. both
-    /// directions at one station) share a single HTTPS request.
+    /// Fetch every row over one HTTPS connection. Rows on the same stop and
+    /// route (e.g. both directions at one station) share a single request.
+    /// Failed rows are logged; see `summary` for the rest.
     pub fn refresh(b: *Board, buf: []u8) void {
+        const start = sys.nowMs();
+        var session = net.Session{ .host = host };
+        defer session.close();
+        b.last_requests = 0;
         var done: [max_lines]bool = @splat(false);
         for (b.rows(), 0..) |first, i| {
             if (done[i]) continue;
-            const start = sys.nowMs();
-            const body = b.fetchGroup(i, buf);
-            const ms = sys.nowMs() - start;
-            var shared: usize = 0;
+            const body = b.fetchGroup(&session, i, buf);
             for (b.rows()[i..], i..) |line, j| {
                 if (!sameGroup(first, line)) continue;
                 done[j] = true;
-                shared += 1;
                 const dep = &b.departures[j];
                 dep.* = if (body) |json| parse(json, line.direction) catch |e| .{ .err = @errorName(e) } else |e| .{ .err = @errorName(e) };
                 if (dep.err) |e| {
-                    const detail = if (std.mem.eql(u8, e, "Tls")) @errorName(net.last_tls_error) else "";
-                    sys.log("mbta {s}: {s} {s}", .{ line.label, e, detail });
+                    sys.log("mbta {s}: {s}", .{ line.label, e });
                     continue;
                 }
-                sys.log("mbta {s}: {d} departures", .{ line.label, dep.n });
                 if (dep.utc_offset) |off| b.utc_offset = off;
                 if (b.utc_offset) |off| b.updated = sys.localHHMM(off);
             }
-            sys.log("mbta {s} @ {s}: 1 request for {d} row(s) in {d} ms", .{ first.route, first.stop, shared, ms });
         }
+        b.last_ms = sys.nowMs() - start;
+    }
+
+    /// Departures found per row, e.g. "3/3/2", with "x" for a failed row.
+    pub fn summary(b: *const Board, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        for (b.departures[0..b.n], 0..) |dep, i| {
+            if (i > 0) w.writeByte('/') catch break;
+            if (dep.err != null) w.writeByte('x') catch break else w.print("{d}", .{dep.n}) catch break;
+        }
+        return w.buffered();
     }
 
     fn sameGroup(a: Line, b: Line) bool {
@@ -96,14 +108,15 @@ pub const Board = struct {
     }
 
     /// Predictions for row `i`'s stop and route, in all directions.
-    fn fetchGroup(b: *Board, i: usize, buf: []u8) ![]u8 {
+    fn fetchGroup(b: *Board, session: *net.Session, i: usize, buf: []u8) ![]u8 {
         const line = b.lines[i];
         var path_buf: [384]u8 = undefined;
         // The predictions endpoint silently ignores an unknown stop filter and
         // returns other stops on the route, so make sure the stop exists first.
         if (!b.stopChecked(line.stop)) {
             const stop_path = try std.mem.print(&path_buf, "/stops/{s}?fields%5Bstop%5D=name", .{line.stop});
-            _ = net.getTls(host, stop_path, buf) catch |e| return if (e == error.HttpStatus) error.UnknownStop else e;
+            b.last_requests += 1;
+            _ = session.get(stop_path, buf) catch |e| return if (e == error.HttpStatus) error.UnknownStop else e;
             b.stop_ok[i] = true;
         }
         // Both directions, sorted by time. Predictions without a time sort
@@ -111,7 +124,8 @@ pub const Board = struct {
         const path = try std.mem.print(&path_buf, "/predictions?filter%5Bstop%5D={s}&filter%5Broute%5D={s}" ++
             "&sort=departure_time&page%5Blimit%5D=20" ++
             "&fields%5Bprediction%5D=departure_time,arrival_time,direction_id", .{ line.stop, line.route });
-        return net.getTls(host, path, buf);
+        b.last_requests += 1;
+        return session.get(path, buf);
     }
 
     fn stopChecked(b: *const Board, stop: []const u8) bool {
@@ -219,4 +233,14 @@ test parse {
     try std.testing.expectEqual(@as(usize, 3), (try parse(json, null)).n);
     try std.testing.expectEqual(@as(usize, 0), (try parse("{\"data\":[]}", 0)).n);
     try std.testing.expectError(error.BadResponse, parse("{\"errors\":[]}", 0));
+}
+
+test "Board.summary" {
+    var b = Board{};
+    try b.add("place-cntsq Red 0 A");
+    try b.add("place-cntsq Red 1 B");
+    b.departures[0].n = 3;
+    b.departures[1].err = "Timeout";
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("3/x", b.summary(&buf));
 }

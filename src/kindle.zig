@@ -1,4 +1,5 @@
-//! Kindle 3 system integration: battery, wifi and RTC suspend.
+//! Kindle 3 system integration: battery, RTC suspend and wake-ups. Wifi is in
+//! wifi.zig.
 
 const std = @import("std");
 const c = std.c;
@@ -89,123 +90,6 @@ fn openAppend(path: [:0]const u8) ?c.fd_t {
     return if (fd < 0) null else fd;
 }
 
-// ------------------------------------------------------------------- wifi
-
-/// wifid, Amazon's wifi service, stopped answering and restarting it didn't
-/// help.
-pub var wifi_service_down = false;
-
-/// When wifid was last restarted (wall-clock seconds), to space restarts out.
-var last_restart: i64 = 0;
-
-/// Switch wifi on or off through wifid. wifid sometimes crashes: it then
-/// stops answering, wifi stays on, and the kernel refuses to suspend. So
-/// restart it, but at most once every 10 minutes, and never one that still
-/// answers: restarting wifid twice in quick succession once left the Kindle
-/// without wifi hardware until it was rebooted.
-pub fn setWifi(on: bool) void {
-    if (enableWifi(on)) {
-        wifi_service_down = false;
-        return;
-    }
-    if (sys.realtimeSec() - last_restart < 600) {
-        wifi_service_down = true;
-        return;
-    }
-    restartWifiService();
-    wifi_service_down = !enableWifi(on);
-}
-
-fn enableWifi(on: bool) bool {
-    return sys.run("lipc-set-prop com.lab126.wifid enable {d}", .{@intFromBool(on)});
-}
-
-/// wifid's connection state ("CONNECTED", "PENDING", "NA"...), or "" when
-/// it doesn't answer.
-fn wifiServiceState(buf: []u8) []const u8 {
-    const out = sys.output("lipc-get-prop com.lab126.wifid cmState 2>/dev/null && echo .", buf) orelse return "";
-    const trimmed = std.mem.trim(u8, out, " \r\n");
-    // The trailing "." only appears when lipc-get-prop succeeded.
-    if (!std.mem.endsWith(u8, trimmed, ".")) return "";
-    return std.mem.trim(u8, trimmed[0 .. trimmed.len - 1], " \r\n");
-}
-
-/// Restart wifid and wait up to a minute for it to answer: after a crash the
-/// wifi hardware took about 30 s to come back. The init script runs in the
-/// background with its output discarded, so it can't block the app.
-fn restartWifiService() void {
-    last_restart = sys.realtimeSec();
-    sys.log("restarting the wifi service", .{});
-    if (!sys.run("[ -x /etc/init.d/wifid ]", .{})) return;
-    _ = sys.run("(/etc/init.d/wifid stop; sleep 1; /etc/init.d/wifid start) </dev/null >/dev/null 2>&1 &", .{});
-    const start = sys.nowMs();
-    sys.sleepMs(3000); // let the script stop the old service first
-    while (sys.nowMs() - start < 60_000) : (sys.sleepMs(2000)) {
-        var buf: [64]u8 = undefined;
-        const state = wifiServiceState(&buf);
-        if (state.len == 0) continue;
-        sys.log("wifi service answers again after {d} ms ({s})", .{ sys.nowMs() - start, state });
-        return;
-    }
-    sys.log("wifi service did not answer within a minute", .{});
-}
-
-/// Before switching wifi off after a successful fetch, give wifid up to
-/// `max_ms` to report CONNECTED. The network is usable a second or so
-/// before that, and switching off mid-way seems to leave wifid unready, or
-/// crashed, on later wake-ups. Logs only when it had to wait.
-pub fn letWifiFinish(max_ms: i64) void {
-    const start = sys.nowMs();
-    var waited = false;
-    while (true) : (sys.sleepMs(250)) {
-        var buf: [64]u8 = undefined;
-        const state = wifiServiceState(&buf);
-        const elapsed = sys.nowMs() - start;
-        if (std.mem.eql(u8, state, "CONNECTED")) {
-            if (waited) sys.log("waited {d} ms for wifi to finish connecting", .{elapsed});
-            return;
-        }
-        if (elapsed >= max_ms) {
-            sys.log("switching wifi off while it is {s}", .{if (state.len > 0) state else "not answering"});
-            return;
-        }
-        waited = true;
-    }
-}
-
-/// After a network failure, with wifi still on: how far the connection got.
-/// No address means wifi or DHCP failed; a reachable gateway with failing
-/// DNS means the wifi is fine but the internet is down. Only named fields
-/// are logged, so no MAC addresses or device identifiers reach the log.
-pub fn logNetwork() void {
-    var buf: [512]u8 = undefined;
-    const out = sys.output(
-        \\ip=$(ifconfig wlan0 2>/dev/null | grep 'inet addr' | tr -s ' ' | cut -d' ' -f3)
-        \\gw=$(route -n 2>/dev/null | grep '^0\.0\.0\.0' | tr -s ' ' | cut -d' ' -f2)
-        \\echo "wifid=$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null) signal=$(lipc-get-prop com.lab126.wifid signalStrength 2>/dev/null)"
-        \\echo "ip=${ip:-none} gateway=${gw:-none} link=$(grep wlan0 /proc/net/wireless 2>/dev/null | tr -s ' ')"
-        \\[ -n "$gw" ] && echo "gateway ping: $(ping -c 1 "$gw" 2>&1 | grep -e received -e alive | head -n 1)"
-    , &buf) orelse return;
-    var lines = std.mem.tokenizeScalar(u8, out, '\n');
-    while (lines.next()) |line| sys.log("network: {s}", .{line});
-}
-
-/// How far a wifi connection has got, as one line: wifid's state, whether
-/// the radio is associated with an access point, and whether wlan0 has an
-/// address. Like logNetwork, it reports no addresses or identifiers.
-pub fn wifiState(buf: []u8) []const u8 {
-    const out = sys.output(
-        \\s=$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null)
-        \\case "$(iwconfig wlan0 2>/dev/null)" in
-        \\*Not-Associated*) s="$s, not associated" ;;
-        \\*"Access Point"*) s="$s, associated" ;;
-        \\esac
-        \\ifconfig wlan0 2>/dev/null | grep -q 'inet addr' && s="$s, has ip"
-        \\echo "${s:-unknown}"
-    , buf) orelse return "unknown";
-    return std.mem.trim(u8, out, " \r\n");
-}
-
 // ---------------------------------------------------------------- suspend
 //
 // Sleep between updates by suspending the kernel directly, the way
@@ -266,31 +150,28 @@ fn errnoError(path: []const u8) error{ Busy, SysfsWrite } {
     return if (e == .BUSY) error.Busy else error.SysfsWrite;
 }
 
-pub const WakeSource = enum { power_button, unknown, other };
+pub const Wake = struct {
+    /// The kernel's name for what woke the Kindle, e.g. "RTC", or "unknown".
+    source: []const u8,
 
-/// After a resume: log what woke the Kindle (from the kernel log, e.g.
-/// "Power Button") and which alarm the PMIC clock holds.
-pub fn logWakeInfo() WakeSource {
-    var buf: [512]u8 = undefined;
-    const line = sys.output("dmesg | grep 'wakeup:source=' | tail -n 1", &buf) orelse "";
-    const key = "source=";
-    const source = if (std.mem.find(u8, line, key)) |i|
-        std.mem.trimEnd(u8, std.mem.sliceTo(line[i + key.len ..], '\n'), ": \r")
-    else
-        "unknown";
-    var rbuf: [512]u8 = undefined;
-    const rtc = sys.output("grep -e rtc_time -e alrm_time -e alrm_date /proc/driver/rtc", &rbuf) orelse "";
-    var flat: [160]u8 = undefined;
-    var n: usize = 0;
-    for (rtc) |ch| {
-        if (n == flat.len) break;
-        flat[n] = if (ch == '\n' or ch == '\t') ' ' else ch;
-        n += 1;
+    pub fn byPowerSwitch(w: Wake) bool {
+        return std.mem.find(u8, w.source, "Power") != null;
     }
-    sys.log("woken by: {s}; {s}", .{ source, std.mem.trim(u8, flat[0..n], " ") });
-    if (std.mem.eql(u8, source, "unknown")) return .unknown;
-    if (std.mem.find(u8, source, "Power") != null) return .power_button;
-    return .other;
+};
+
+/// After a resume: what woke the Kindle, from the kernel log. `buf` holds
+/// the returned name. When the kernel didn't say, the RTC's clock and
+/// alarm are logged to help work out why.
+pub fn wakeSource(buf: []u8) Wake {
+    const line = sys.output("dmesg | grep 'wakeup:source=' | tail -n 1", buf) orelse "";
+    const key = "source=";
+    const i = std.mem.find(u8, line, key) orelse {
+        var rbuf: [512]u8 = undefined;
+        const rtc = sys.output("grep -e rtc_time -e alrm_time -e alrm_date /proc/driver/rtc | tr '\\n\\t' '  '", &rbuf) orelse "";
+        sys.log("wake source unknown; {s}", .{std.mem.trim(u8, rtc, " ")});
+        return .{ .source = "unknown" };
+    };
+    return .{ .source = std.mem.trimEnd(u8, std.mem.sliceTo(line[i + key.len ..], '\n'), ": \r") };
 }
 
 /// Log the CPU's feature flags. "vfp" among them means a build that uses

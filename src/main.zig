@@ -16,6 +16,7 @@ const forecast = @import("forecast.zig");
 const kindle = @import("kindle.zig");
 const sys = @import("sys.zig");
 const ui = @import("ui.zig");
+const wifi = @import("wifi.zig");
 
 const log = sys.log;
 const Weather = forecast.Weather;
@@ -36,7 +37,7 @@ const Config = struct {
     battery: ?u8 = null,
     /// Turn wifi on only for each fetch (Kindle only).
     wifi_saver: bool = false,
-    /// Suspend between updates, woken by powerd's RTC alarm (Kindle only).
+    /// Suspend between updates, woken by the RTC alarm (Kindle only).
     sleep: bool = false,
     /// Append a CSV row per poll (battery level etc.) to this file.
     battery_log: ?[:0]const u8 = null,
@@ -339,6 +340,23 @@ const Inputs = struct {
 var screen: cv.Canvas = .{};
 var net_buf: [64 * 1024]u8 = undefined;
 
+/// How long each part of an update took (ms), for its log line.
+const Times = struct {
+    /// Wifi on until the network was usable (-1: not seen, or no wifi saver).
+    network: i64 = -1,
+    forecast: i64 = 0,
+    mbta: i64 = 0,
+    /// Waiting for wifid to finish connecting, then switching wifi off.
+    wifi_off: i64 = 0,
+    draw: i64 = 0,
+    show: i64 = 0,
+};
+
+/// Milliseconds as seconds with one decimal, for log lines.
+fn secs(ms: i64) f64 {
+    return @as(f64, @floatFromInt(ms)) / 1000;
+}
+
 const App = struct {
     cfg: Config,
     fb: display.Framebuffer,
@@ -349,6 +367,8 @@ const App = struct {
     weather: ?Weather = null,
     /// How long the last fetch waited for wifi, or -1 (saver off / failed).
     wifi_ms: i64 = -1,
+    /// How long each part of the current update took.
+    times: Times = .{},
     /// Consecutive failed updates, for backing off while offline.
     fail_streak: u32 = 0,
     /// Consecutive refused suspends (--sleep).
@@ -427,14 +447,16 @@ const App = struct {
         if (app.cfg.json) |path| {
             const w = try forecast.parse(try sys.readFile(path, &net_buf));
             app.noteZone(w);
-            if (app.mbtaLive()) app.board.refresh(&net_buf); // MBTA stays live
+            if (app.mbtaLive()) app.refreshMbta(); // MBTA stays live
             return w;
         }
-        if (app.cfg.wifi_saver) kindle.setWifi(true);
+        if (app.cfg.wifi_saver) wifi.on();
         const result = app.fetchOnline();
         if (app.cfg.wifi_saver) {
-            if (result) |_| kindle.letWifiFinish(3000) else |_| {}
-            kindle.setWifi(false);
+            const t = sys.nowMs();
+            if (result) |_| _ = wifi.finishConnecting(3000) else |_| {}
+            wifi.off();
+            app.times.wifi_off = sys.nowMs() - t;
         }
         return result;
     }
@@ -445,17 +467,22 @@ const App = struct {
         app.noteZone(result);
         // `result` has been parsed out of net_buf, so the buffer is free again.
         if (result) |_| {
-            if (app.mbtaLive()) app.board.refresh(&net_buf);
+            if (app.mbtaLive()) app.refreshMbta();
         } else |e| switch (e) {
             error.Resolve, error.Connect, error.Timeout => {
                 // Snapshot now, before wifi is switched off.
-                kindle.logNetwork();
+                wifi.logNetwork();
                 // Without a network, MBTA would only fail too, after more radio time.
                 if (app.mbtaLive()) log("no network; skipping MBTA", .{});
             },
-            else => if (app.mbtaLive()) app.board.refresh(&net_buf),
+            else => if (app.mbtaLive()) app.refreshMbta(),
         }
         return result;
+    }
+
+    fn refreshMbta(app: *App) void {
+        app.board.refresh(&net_buf);
+        app.times.mbta = app.board.last_ms;
     }
 
     /// With the wifi saver, retry while the network comes up after switching
@@ -463,14 +490,17 @@ const App = struct {
     /// update, since connects during flaky spells have taken nearly a minute.
     fn fetchForecast(app: *App) !Weather {
         const cfg = &app.cfg;
-        const start = sys.nowMs();
-        var connect = Connecting{ .start = start, .limit_ms = if (app.fail_streak > 0) 120_000 else 60_000 };
+        // Wifi may have been switched on as the Kindle woke, before this.
+        const start = wifi.on_since orelse sys.nowMs();
+        var connect = wifi.Connecting{ .start = start, .limit_ms = if (app.fail_streak > 0) 120_000 else 60_000 };
         while (true) {
             if (cfg.wifi_saver) connect.wait();
+            const t = sys.nowMs();
             if (forecast.fetch(cfg.lat, cfg.lon, cfg.units, &net_buf)) |w| {
+                app.times.forecast = sys.nowMs() - t;
                 if (cfg.wifi_saver) {
                     app.wifi_ms = sys.nowMs() - start;
-                    log("fetched {d} ms after enabling wifi (network up after {d} ms)", .{ app.wifi_ms, connect.up_ms });
+                    app.times.network = connect.up_ms;
                 }
                 return w;
             } else |err| switch (err) {
@@ -480,47 +510,6 @@ const App = struct {
             sys.sleepMs(500);
         }
     }
-
-    /// Watches the network come up after wifi is switched on.
-    const Connecting = struct {
-        start: i64,
-        limit_ms: i64,
-        /// When the network was first seen up, in ms since `start`, or -1.
-        up_ms: i64 = -1,
-        next_log_ms: i64 = 12_000,
-        state_buf: [128]u8 = undefined,
-        state: []const u8 = "",
-
-        /// Wait until there is a route and a DNS server, so that the fetch
-        /// starts as soon as it can work. Gives up after 10 s, or at the
-        /// limit, and lets the fetch try anyway.
-        fn wait(w: *Connecting) void {
-            const give_up = @min(sys.nowMs() + 10_000, w.start + w.limit_ms);
-            while (sys.nowMs() < give_up) : (sys.sleepMs(200)) {
-                if (net.hasDefaultRoute()) {
-                    const now = sys.nowMs() - w.start;
-                    if (w.up_ms < 0) w.up_ms = now;
-                    // Don't insist on resolv.conf: allow it 1.5 s to appear.
-                    if (net.hasNameserver() or now - w.up_ms > 1500) return;
-                }
-                w.logProgress();
-            }
-        }
-
-        /// A normal connect takes under 12 s. Past that, log each change in
-        /// how far it has got (checked every 3 s), to show where it stalls.
-        fn logProgress(w: *Connecting) void {
-            const elapsed = sys.nowMs() - w.start;
-            if (elapsed < w.next_log_ms) return;
-            w.next_log_ms = elapsed + 3000;
-            var buf: [128]u8 = undefined;
-            const s = kindle.wifiState(&buf);
-            if (std.mem.eql(u8, s, w.state)) return;
-            log("wifi after {d}s: {s}", .{ @divTrunc(elapsed, 1000), s });
-            @memcpy(w.state_buf[0..s.len], s);
-            w.state = w.state_buf[0..s.len];
-        }
-    };
 
     fn draw(app: *App, w: *const Weather, status: ui.Status) void {
         ui.render(&screen, .{
@@ -538,15 +527,21 @@ const App = struct {
 
     /// Fetch, render and display once. Returns whether the fetch succeeded.
     fn update(app: *App) bool {
-        defer app.fb.show(&screen);
+        app.times = .{};
+        defer {
+            const t = sys.nowMs();
+            app.fb.show(&screen);
+            app.times.show = sys.nowMs() - t;
+        }
         var result = app.fetch();
         if (result) |*w| {
             w.stampNow();
             app.weather = w.*;
             app.fail_streak = 0;
+            const t = sys.nowMs();
             app.draw(w, app.warning() orelse .ok);
-            const pct: i32 = if (app.battery()) |b| b.pct else -1;
-            log("updated: {d:.1}° code {d}, battery {d}%", .{ w.temp, w.code, pct });
+            app.times.draw = sys.nowMs() - t;
+            app.logUpdate(w);
             app.logBattery("ok");
             return true;
         } else |err| {
@@ -561,6 +556,26 @@ const App = struct {
         }
     }
 
+    /// One line per update: what was shown, and where the time went.
+    fn logUpdate(app: *App, w: *const Weather) void {
+        var buf: [320]u8 = undefined;
+        var line: std.Io.Writer = .fixed(&buf);
+        const t = app.times;
+        const pct: i32 = if (app.battery()) |b| b.pct else -1;
+        line.print("updated: {d:.1}° code {d}, battery {d}%;", .{ w.temp, w.code, pct }) catch {};
+        if (app.cfg.wifi_saver) {
+            if (t.network >= 0) line.print(" network {d:.1} s,", .{secs(t.network)}) catch {} else line.print(" network not seen,", .{}) catch {};
+        }
+        line.print(" forecast {d:.1} s,", .{secs(t.forecast)}) catch {};
+        if (app.mbtaLive()) {
+            var sb: [16]u8 = undefined;
+            line.print(" MBTA {s} in {d:.1} s ({d} requests),", .{ app.board.summary(&sb), secs(t.mbta), app.board.last_requests }) catch {};
+        }
+        if (app.cfg.wifi_saver) line.print(" wifi off {d:.1} s,", .{secs(t.wifi_off)}) catch {};
+        line.print(" draw {d:.1} s", .{secs(t.draw)}) catch {};
+        log("{s}", .{line.buffered()});
+    }
+
     fn logBattery(app: *App, result: []const u8) void {
         if (app.cfg.battery_log) |path| kindle.logBattery(path, app.battery(), result, app.wifi_ms);
     }
@@ -572,7 +587,7 @@ const App = struct {
     /// alone, either one empties the battery or stops the updates.
     fn warning(app: *const App) ?ui.Status {
         if (app.sleep_fails >= sleep_fails_warn) return .{ .note = "Not sleeping, draining battery: restart Kindle" };
-        if (kindle.wifi_service_down) return .{ .note = "Wifi service stopped: restart Kindle" };
+        if (wifi.service_down) return .{ .note = "Wifi service stopped: restart Kindle" };
         return null;
     }
 
@@ -617,6 +632,8 @@ const App = struct {
                 due = app.nextDue(started, ok);
             }
 
+            // Without input devices (e.g. testing under qemu) there are no keys to wait for.
+            if (user_awake and app.inputs.n == 0) user_awake = false;
             if (user_awake) {
                 log("awake: Home exits, M switches view, other keys refresh; sleeping in 60 s", .{});
                 const action = app.inputs.wait(60_000);
@@ -646,15 +663,17 @@ const App = struct {
             };
             app.sleep_fails = 0;
             const slept = sys.realtimeSec() - start;
-            switch (kindle.logWakeInfo()) {
-                .power_button => {
-                    log("woken by the power switch after {d}s (asked {d}s)", .{ slept, asked });
-                    app.wokenBySwitch();
-                    user_awake = true;
-                    due = 0;
-                },
-                else => log("woke after {d}s (asked {d}s, {d}s until due)", .{ slept, asked, due - sys.realtimeSec() }),
-            }
+            // An update is due: switch wifi on first, so it connects while
+            // the wake-up is looked into and logged.
+            if (app.cfg.wifi_saver and app.cfg.json == null and sys.realtimeSec() >= due - 30) wifi.on();
+            var wb: [512]u8 = undefined;
+            const wake = kindle.wakeSource(&wb);
+            if (wake.byPowerSwitch()) {
+                log("woken by the power switch after {d}s (asked {d}s)", .{ slept, asked });
+                app.wokenBySwitch();
+                user_awake = true;
+                due = 0;
+            } else log("woke after {d}s (asked {d}s, {s})", .{ slept, asked, wake.source });
         }
     }
 
@@ -673,21 +692,9 @@ const App = struct {
     fn suspendFailed(app: *App) i64 {
         app.sleep_fails += 1;
         if (app.sleep_fails == 1) kindle.logSuspendFailure();
-        if (app.cfg.wifi_saver and (app.sleep_fails == 2 or app.sleep_fails % 10 == 0)) cycleWifi();
+        if (app.cfg.wifi_saver and (app.sleep_fails == 2 or app.sleep_fails % 10 == 0)) wifi.cycle();
         if (app.sleep_fails == sleep_fails_warn) app.showNote(app.warning().?.note);
         return if (app.sleep_fails < sleep_fails_warn) 15 else 60;
-    }
-
-    /// The usual refusal is the wifi driver's ("Could not suspend device
-    /// ar6000"). The old build cleared it, by accident, by staying awake
-    /// until the next update switched wifi on and off. Do that now instead.
-    fn cycleWifi() void {
-        log("switching wifi on and off again", .{});
-        kindle.setWifi(true);
-        var connect = Connecting{ .start = sys.nowMs(), .limit_ms = 10_000 };
-        connect.wait();
-        if (connect.up_ms >= 0) kindle.letWifiFinish(3000);
-        kindle.setWifi(false);
     }
 
     /// The power switch woke us: drop keys pressed while asleep and show that
@@ -721,7 +728,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
         w.stampNow();
         app.draw(&w, .ok);
         try display.writePng(png, &screen);
-        app.logBattery("ok");
         return;
     }
 
@@ -742,4 +748,5 @@ test {
     _ = display;
     _ = forecast;
     _ = net;
+    _ = wifi;
 }

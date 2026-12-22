@@ -1,4 +1,4 @@
-//! Tiny blocking HTTP/1.0 GET over libc sockets, plain or TLS.
+//! Tiny blocking HTTP GET over libc sockets, plain or TLS (with keep-alive).
 //!
 //! Deliberately avoids std.net: the Kindle 3 runs Linux 2.6.26, which
 //! rejects SOCK_CLOEXEC in socket(). musl's wrappers fall back gracefully;
@@ -20,16 +20,13 @@ const timeout_ms = 20_000;
 
 pub const Error = error{ Resolve, Connect, Timeout, Io, Tls, HttpStatus, BadResponse, TooLarge };
 
-/// The underlying error when `getTls` returns error.Tls (for logging).
-pub var last_tls_error: anyerror = error.Unexpected;
-
 /// Fetch `http://host/path` into `buf`; returns the response body.
 pub fn get(host: [:0]const u8, path: []const u8, buf: []u8) Error![]u8 {
     const fd = try connectHost(host, "80");
     defer _ = c.close(fd);
 
     var req_buf: [1024]u8 = undefined;
-    const req = try request(&req_buf, host, path);
+    const req = try request(&req_buf, host, path, false);
     try writeAll(fd, req);
 
     var len: usize = 0;
@@ -49,7 +46,7 @@ pub fn get(host: [:0]const u8, path: []const u8, buf: []u8) Error![]u8 {
 
 // ------------------------------------------------------------------- TLS
 
-/// Root certificates (PEM) trusted for TLS. Set once before `getTls`.
+/// Root certificates (PEM) trusted for TLS. Set once before the first request.
 pub var root_pem: []const u8 = "";
 
 var ca_bundle: Certificate.Bundle = .empty;
@@ -57,54 +54,148 @@ var ca_loaded = false;
 var ca_lock: Io.RwLock = .init;
 
 // TLS needs buffers big enough for a full record; keep them off the stack.
+// Shared, so only one Session can be open at a time.
 var tls_read_buf: [tls.Client.min_buffer_len + 8192]u8 = undefined;
 var tls_write_buf: [1024]u8 = undefined;
 var sock_read_buf: [tls.Client.min_buffer_len]u8 = undefined;
 var sock_write_buf: [tls.Client.min_buffer_len]u8 = undefined;
 
-/// Fetch `https://host/path` into `buf`; returns the response body.
-pub fn getTls(host: [:0]const u8, path: []const u8, buf: []u8) Error![]u8 {
-    const now_ns = realtimeNs();
-    if (!ca_loaded) {
-        loadRoots(@intCast(@divFloor(now_ns, std.time.ns_per_s))) catch |e| return tlsFail(e);
-        ca_loaded = true;
+/// An HTTPS connection to one host that carries several requests in a row
+/// (HTTP/1.1 keep-alive). Each request after the first saves a TLS
+/// handshake, about 0.4 s of radio time on the Kindle. Opened by the first
+/// `get`; must not move after that.
+pub const Session = struct {
+    host: [:0]const u8,
+    fd: c.fd_t = -1,
+    sock_r: FdReader = undefined,
+    sock_w: FdWriter = undefined,
+    client: tls.Client = undefined,
+
+    pub fn close(s: *Session) void {
+        if (s.fd >= 0) _ = c.close(s.fd);
+        s.fd = -1;
     }
 
-    const fd = try connectHost(host, "443");
-    defer _ = c.close(fd);
-    var sock_r = FdReader.init(fd, &sock_read_buf);
-    var sock_w = FdWriter.init(fd, &sock_write_buf);
-
-    var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
-    readUrandom(&entropy) catch |e| return tlsFail(e);
-
-    var client = tls.Client.init(&sock_r.interface, &sock_w.interface, .{
-        .host = .{ .explicit = host },
-        // The lock is only ever taken shared and uncontended, which is a
-        // single atomic op that never calls into `io`.
-        .ca = .{ .bundle = .{ .gpa = std.heap.c_allocator, .io = Io.failing, .lock = &ca_lock, .bundle = &ca_bundle } },
-        .read_buffer = &tls_read_buf,
-        .write_buffer = &tls_write_buf,
-        .entropy = &entropy,
-        .realtime_now = .{ .nanoseconds = now_ns },
-        // Fine for HTTP/1.0 + Connection: close, where EOF ends the body.
-        .allow_truncation_attacks = true,
-    }) catch |e| return tlsFail(cause(sock_r.err, sock_w.err, e));
-
-    var req_buf: [1024]u8 = undefined;
-    const req = try request(&req_buf, host, path);
-    client.writer.writeAll(req) catch |e| return tlsFail(cause(null, sock_w.err, e));
-    client.writer.flush() catch |e| return tlsFail(cause(null, sock_w.err, e));
-    sock_w.interface.flush() catch |e| return tlsFail(cause(null, sock_w.err, e));
-
-    var len: usize = 0;
-    while (true) {
-        if (len == buf.len) return error.TooLarge;
-        const n = client.reader.readSliceShort(buf[len..]) catch |e| return tlsFail(cause(sock_r.err, null, e));
-        if (n == 0) break;
-        len += n;
+    /// Fetch `https://host/path` into `buf`; returns the response body.
+    pub fn get(s: *Session, path: []const u8, buf: []u8) Error![]u8 {
+        const reused = s.fd >= 0;
+        if (!reused) try s.connect();
+        return s.exchange(path, buf, true) catch |e| {
+            s.close();
+            switch (e) {
+                // The server may have dropped an idle connection: retry
+                // once on a fresh one.
+                error.Io, error.Tls => if (reused) {
+                    try s.connect();
+                    return s.exchange(path, buf, true) catch |again| {
+                        s.close();
+                        return narrow(again);
+                    };
+                },
+                // No Content-Length, so the body's end can't be found while
+                // the connection stays open: ask again without keep-alive.
+                error.Unframed => {
+                    try s.connect();
+                    defer s.close();
+                    return s.exchange(path, buf, false) catch |again| narrow(again);
+                },
+                else => {},
+            }
+            return narrow(e);
+        };
     }
-    return body(buf[0..len]);
+
+    fn connect(s: *Session) Error!void {
+        const now_ns = realtimeNs();
+        if (!ca_loaded) {
+            loadRoots(@intCast(@divFloor(now_ns, std.time.ns_per_s))) catch |e| return tlsFail(e);
+            ca_loaded = true;
+        }
+        s.fd = try connectHost(s.host, "443");
+        errdefer s.close();
+        s.sock_r = FdReader.init(s.fd, &sock_read_buf);
+        s.sock_w = FdWriter.init(s.fd, &sock_write_buf);
+
+        var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+        readUrandom(&entropy) catch |e| return tlsFail(e);
+
+        s.client = tls.Client.init(&s.sock_r.interface, &s.sock_w.interface, .{
+            .host = .{ .explicit = s.host },
+            // The lock is only ever taken shared and uncontended, which is a
+            // single atomic op that never calls into `io`.
+            .ca = .{ .bundle = .{ .gpa = std.heap.c_allocator, .io = Io.failing, .lock = &ca_lock, .bundle = &ca_bundle } },
+            .read_buffer = &tls_read_buf,
+            .write_buffer = &tls_write_buf,
+            .entropy = &entropy,
+            .realtime_now = .{ .nanoseconds = now_ns },
+            // Only reached without keep-alive (HTTP/1.0 + Connection: close),
+            // where EOF ends the body.
+            .allow_truncation_attacks = true,
+        }) catch |e| return tlsFail(cause(s.sock_r.err, s.sock_w.err, e));
+    }
+
+    /// One request and its response. With keep-alive the response must
+    /// carry a Content-Length (else error.Unframed); without, the server
+    /// closes the connection after the body.
+    fn exchange(s: *Session, path: []const u8, buf: []u8, keep_alive: bool) (Error || error{Unframed})![]u8 {
+        var req_buf: [1024]u8 = undefined;
+        const req = try request(&req_buf, s.host, path, keep_alive);
+        s.client.writer.writeAll(req) catch |e| return tlsFail(cause(null, s.sock_w.err, e));
+        s.client.writer.flush() catch |e| return tlsFail(cause(null, s.sock_w.err, e));
+        s.sock_w.interface.flush() catch |e| return tlsFail(cause(null, s.sock_w.err, e));
+
+        // Read what has arrived rather than asking for a fixed amount, which
+        // would wait for bytes a kept-alive connection never sends.
+        const r = &s.client.reader;
+        var len: usize = 0;
+        var total: ?usize = null;
+        while (total == null or len < total.?) {
+            const limit = total orelse buf.len;
+            if (len == limit) return error.TooLarge;
+            const avail = r.peekGreedy(1) catch |e| switch (e) {
+                error.EndOfStream => if (!keep_alive) break else return error.Io,
+                else => return tlsFail(cause(s.sock_r.err, null, e)),
+            };
+            const n = @min(avail.len, limit - len);
+            @memcpy(buf[len..][0..n], avail[0..n]);
+            r.toss(n);
+            len += n;
+            if (keep_alive and total == null) if (std.mem.find(u8, buf[0..len], "\r\n\r\n")) |h| {
+                total = h + 4 + (contentLength(buf[0..h]) orelse return error.Unframed);
+                if (total.? > buf.len) return error.TooLarge;
+            };
+        }
+        return body(buf[0..len]);
+    }
+
+    fn narrow(e: (Error || error{Unframed})) Error {
+        return switch (e) {
+            error.Unframed => error.BadResponse,
+            inline else => |other| other,
+        };
+    }
+};
+
+/// The Content-Length in a response's headers, or null if there is none or
+/// the body is chunked.
+fn contentLength(headers: []const u8) ?usize {
+    var length: ?usize = null;
+    var lines = std.mem.splitSequence(u8, headers, "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return null;
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) length = std.fmt.parseInt(usize, value, 10) catch return null;
+    }
+    return length;
+}
+
+test contentLength {
+    try std.testing.expectEqual(@as(?usize, 8547), contentLength("HTTP/1.1 200 OK\r\nContent-Length: 8547\r\nConnection: keep-alive"));
+    try std.testing.expectEqual(@as(?usize, 12), contentLength("HTTP/1.1 200 OK\r\ncontent-length:12"));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("HTTP/1.1 200 OK\r\nConnection: close"));
 }
 
 /// Prefer the socket-level error (e.g. Timeout) over the generic ReadFailed.
@@ -114,8 +205,9 @@ fn cause(r: ?Error, w: ?Error, e: anyerror) anyerror {
     return e;
 }
 
+/// Log the underlying TLS error, which the caller only sees as error.Tls.
 fn tlsFail(e: anyerror) Error {
-    last_tls_error = e;
+    if (e != error.Timeout) sys.log("tls: {s}", .{@errorName(e)});
     return switch (e) {
         error.Timeout => error.Timeout,
         else => error.Tls,
@@ -233,48 +325,15 @@ const FdWriter = struct {
     }
 };
 
-// ------------------------------------------------------------- readiness
-
-/// Whether there is a default route yet. Cheap enough to poll, unlike a DNS
-/// lookup, which blocks for 5 s when there is no network.
-pub fn hasDefaultRoute() bool {
-    var buf: [2048]u8 = undefined;
-    return defaultRouteIn(sys.readFile("/proc/net/route", &buf) catch return false);
-}
-
-/// `table` is /proc/net/route: "Iface Destination Gateway ...", with
-/// addresses in hex. The default route's destination is 0.0.0.0.
-fn defaultRouteIn(table: []const u8) bool {
-    var lines = std.mem.tokenizeScalar(u8, table, '\n');
-    while (lines.next()) |line| {
-        var cols = std.mem.tokenizeAny(u8, line, "\t ");
-        _ = cols.next() orelse continue;
-        if (std.mem.eql(u8, cols.next() orelse continue, "00000000")) return true;
-    }
-    return false;
-}
-
-test defaultRouteIn {
-    const header = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
-    const subnet = "wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
-    const default = "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
-    try std.testing.expect(!defaultRouteIn(""));
-    try std.testing.expect(!defaultRouteIn(header));
-    try std.testing.expect(!defaultRouteIn(header ++ subnet));
-    try std.testing.expect(defaultRouteIn(header ++ subnet ++ default));
-}
-
-/// Whether DHCP has set a DNS server yet.
-pub fn hasNameserver() bool {
-    var buf: [1024]u8 = undefined;
-    const conf = sys.readFile("/etc/resolv.conf", &buf) catch return false;
-    return std.mem.find(u8, conf, "nameserver") != null;
-}
-
 // ---------------------------------------------------------------- shared
 
-fn request(buf: []u8, host: []const u8, path: []const u8) Error![]const u8 {
-    return std.mem.print(buf, "GET {s} HTTP/1.0\r\nHost: {s}\r\nUser-Agent: k3-weather/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ path, host }) catch error.TooLarge;
+fn request(buf: []u8, host: []const u8, path: []const u8, keep_alive: bool) Error![]const u8 {
+    return std.mem.print(buf, "GET {s} HTTP/{s}\r\nHost: {s}\r\nUser-Agent: k3-weather/1.0\r\nAccept: application/json\r\nConnection: {s}\r\n\r\n", .{
+        path,
+        if (keep_alive) "1.1" else "1.0",
+        host,
+        if (keep_alive) "keep-alive" else "close",
+    }) catch error.TooLarge;
 }
 
 /// Check for "HTTP/1.x 200" and return what follows the headers.

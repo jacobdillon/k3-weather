@@ -1,10 +1,19 @@
 {
   description = "k3-weather: weather + MBTA display for a jailbroken Kindle 3";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Nightly Zig builds. `nix flake update zig` moves to the newest master;
+    # ziglang.org deletes old nightlies after a while, so an old lock may
+    # eventually stop building and need that update.
+    zig = {
+      url = "github:mitchellh/zig-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    { self, nixpkgs, zig }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "x86_64-linux"
@@ -23,7 +32,11 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ pkgs.zig_0_17 ];
+            packages = [
+              zig.packages.${system}.master
+            ]
+            # qemu-arm runs the Kindle build for test/sim.sh.
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.qemu-user ];
           };
         }
       );

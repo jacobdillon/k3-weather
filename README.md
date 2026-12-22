@@ -23,11 +23,12 @@ A full-screen weather and transit display for a jailbroken Kindle 3 (Keyboard), 
 
 ## Build
 
-Requires Zig 0.17. With Nix, `nix develop` gives you a shell with it, pinned in `flake.nix` and `flake.lock`.
+Requires a Zig master build (0.18-dev). With Nix, `nix develop` gives you a shell with one, pinned in `flake.lock` (via [zig-overlay](https://github.com/mitchellh/zig-overlay)). ziglang.org deletes old nightly builds after a while, so if the pinned one has gone, `nix flake update zig` moves to the latest.
 
 ```sh
 zig build --release=small   # Kindle build: a ready-to-copy KUAL extension in zig-out/extensions/weather/
 zig build test              # unit tests
+test/sim.sh                 # sleep and wifi recovery, on the Kindle build under qemu-arm (about 2 minutes)
 ```
 
 Preview on your desktop, with no Kindle needed:
@@ -98,7 +99,7 @@ By default (`SLEEP=1`), the app suspends the Kindle between refreshes and wakes 
 1. It writes the number of seconds until the next refresh to `/sys/devices/platform/mxc_rtc.0/wakeup_enable`, which belongs to Amazon's RTC driver.
 2. It writes `mem` to `/sys/power/state`. That write returns when the RTC alarm, or the power switch, wakes the Kindle.
 
-The next refresh is due one period after the previous one *started*, so the 20–25 s spent waking, reconnecting and fetching doesn't add to every cycle. In testing, the RTC woke the Kindle within 1–2 s of the requested time.
+The next refresh is due one period after the previous one *started*, so the 10–15 s spent waking, reconnecting and fetching doesn't add to every cycle. In testing, the RTC woke the Kindle within 1–2 s of the requested time.
 
 The forecast stays on screen while the Kindle is suspended, because e-ink keeps its image without power. powerd stays out of it: the stock UI remains paused and `preventScreenSaver` remains 1, so the Kindle never shows its own screensaver. After every wake, the log records the kernel's wake source. If the kernel refuses to suspend, see [below](#when-the-kindle-wont-sleep).
 
@@ -155,14 +156,14 @@ Departures are shown as clock times, which stay correct even when the screen is 
 Some technical details:
 
 - **HTTPS.** MBTA's API is HTTPS-only. The app runs Zig's TLS client (`std.crypto.tls`) on its own libc socket code. It verifies certificates against Amazon's root certificates plus the Starfield root that cross-signs them, all embedded in `assets/mbta-roots.pem`; the Kindle's own certificate store is years out of date. If MBTA changes certificate authority, update that file.
-- **No API key.** Without a key, MBTA allows 20 requests a minute. The app makes one request per stop and route per refresh, so the two Red Line rows at Central share one request. It also looks up each stop once.
+- **No API key.** Without a key, MBTA allows 20 requests a minute. The app makes one request per stop and route per refresh, so the two Red Line rows at Central share one request. It also looks up each stop once. A refresh's requests all share one HTTPS connection, which saves a TLS handshake (about 0.4 s on the Kindle) for each request after the first.
 - **Unknown stop IDs.** The predictions endpoint silently ignores an unknown stop and returns departures from other stops on the route. So the app looks up each stop once, and a typo shows up as `Unavailable (UnknownStop)` instead of wrong times.
 
 ## Troubleshooting
 
 The log is `extensions/weather/weather.log`.
 
-- **What's in it:** every line has a timestamp, and each start adds a `=== … start (SLEEP=… …)` marker. The log carries on across runs. If it has passed 200 KB when the app starts, it moves to `weather.log.1`, and up to five older logs are kept. `battery.csv` rotates to `battery.csv.old` at 512 KB, which is about a month of 5-minute rows. Fetches (with wifi connection times), MBTA requests, key presses (with key codes) and sleep/wake events are all logged.
+- **What's in it:** every line has a timestamp, and each start adds a `=== … start (SLEEP=… …)` marker. The log carries on across runs. If it has passed 200 KB when the app starts, it moves to `weather.log.1`, and up to five older logs are kept. `battery.csv` rotates to `battery.csv.old` at 512 KB, which is about a month of 5-minute rows. Each update gets one line: what was shown, then how long each part took (`network` is wifi on until the network was usable, then the forecast, the MBTA requests, switching wifi off, and drawing). Failures, key presses (with key codes) and sleep/wake events are logged too.
 - **The screen looks like a photo negative:** set `EXTRA_ARGS="--no-invert"`. The Kindle 3's 4-bit framebuffer stores white as 0, and the app assumes that by default.
 - **The image is drawn but the screen never changes:** the app tries the `FBIO_EINK_UPDATE_DISPLAY` ioctl first, then `/proc/eink_fb/update_display`. Check the log for errors.
 - **Home doesn't exit:** look up the key code in the log, and add it to the `.quit` case in `Inputs.wait` in `src/main.zig`.
@@ -176,15 +177,17 @@ src/main.zig     config/args, key input, the App: update + the awake/asleep run 
 src/forecast.zig weather model, Open-Meteo fetch, multi-model blend
 src/mbta.zig     MBTA rows, predictions fetch/parse, the Board shown on screen
 src/ui.zig       screen layout: renders a plain Screen value, no I/O
-src/kindle.zig   Kindle integration: battery, wifi, RTC suspend/wake, battery CSV
+src/kindle.zig   Kindle integration: battery, RTC suspend/wake, battery CSV
+src/wifi.zig     wifi on/off through wifid, network readiness, wifid crash recovery
 src/sys.zig      libc helpers: logging, clocks, files, shell commands
 src/canvas.zig   600x800 grayscale canvas, anti-aliased shapes, TrueType text
 src/icons.zig    procedural weather icons + WMO code descriptions
-src/net.zig      minimal HTTP/1.0 client on libc sockets, plain and TLS (std.crypto.tls)
+src/net.zig      minimal HTTP client on libc sockets: plain, and TLS (std.crypto.tls) with keep-alive
 src/display.zig  einkfb framebuffer output (4/8 bpp) and a PNG writer for previews
 src/ttf.c        shim over vendor/stb_truetype.h
 assets/          DejaVu Sans fonts and MBTA root certificates (embedded in the binary)
 kindle/          KUAL extension: menu, launcher script, config
+test/sim.sh      recovery tests: the Kindle build under qemu-arm, with a fake wifid and a kernel that won't suspend
 ```
 
 The Kindle 3 runs Linux 2.6.26, which shapes a few choices:
